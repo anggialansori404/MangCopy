@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { getVersion } from "@tauri-apps/api/app";
-import {
-  checkForUpdate,
-  downloadUpdate,
-  installUpdate,
-  type UpdateUiState,
-} from "./lib/updater";
+import { AppBanners, AppHeader, type View } from "./components/AppHeader";
 import ConflictDialog from "./components/ConflictDialog";
+import { useShellIntegration } from "./hooks/useShellIntegration";
+import { useUpdater } from "./hooks/useUpdater";
+import {
+  CopyFooter,
+  CopyView,
+  type FileRow,
+  type Phase,
+  type Progress,
+  type RowStatus,
+} from "./views/CopyView";
 import HistoryView from "./components/HistoryView";
 import QueueView from "./components/QueueView";
 import SettingsView from "./components/SettingsView";
@@ -30,14 +34,10 @@ import {
   onQueueChanged,
   onSettingsChanged,
   openDestination,
-  pauseJob,
   removeHistoryEntry,
   removeQueueJob,
   resolveConflict,
-  resumeJob,
   setQueuePaused,
-  setShellIntegration,
-  shellIntegrationStatus,
   startJob,
   startQueue,
   statPaths,
@@ -55,14 +55,10 @@ import {
   type QueueSnapshot,
   type QueuedJob,
   type Settings,
-  type ShellIntegrationStatus,
   type SourceInfo,
   type VerifyMode,
 } from "./lib/api";
-import { baseName, formatDuration, humanBytes, humanSpeed, parentDir } from "./lib/format";
 
-type Phase = "setup" | "running" | "done";
-type View = "copy" | "queue" | "history" | "settings";
 
 const DEFAULT_SETTINGS: Settings = {
   defaultVerifyMode: "none",
@@ -82,42 +78,6 @@ const EMPTY_QUEUE: QueueSnapshot = {
   queueRunning: false,
   queuePaused: false,
 };
-type RowStatus =
-  | "pending"
-  | "copying"
-  | "verifying"
-  | "done"
-  | "skipped"
-  | "failed"
-  | "cancelled";
-
-interface FileRow {
-  source: string;
-  destination: string;
-  size: number;
-  status: RowStatus;
-  verified: boolean | null;
-  note: string | null;
-}
-
-interface Progress {
-  bytesDone: number;
-  bytesTotal: number;
-  currentFile: string | null;
-  fileBytesDone: number;
-  fileBytesTotal: number;
-}
-
-const STATUS_ICON: Record<RowStatus, string> = {
-  pending: "bi-circle",
-  copying: "bi-arrow-repeat spin",
-  verifying: "bi-shield-check",
-  done: "bi-check-circle-fill",
-  skipped: "bi-skip-forward-circle",
-  failed: "bi-x-circle-fill",
-  cancelled: "bi-slash-circle",
-};
-
 export default function App() {
   const [view, setView] = useState<View>("copy");
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
@@ -148,11 +108,8 @@ export default function App() {
   const [speed, setSpeed] = useState(0);
   const [elapsed, setElapsed] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
-  const [shellStatus, setShellStatus] = useState<ShellIntegrationStatus | null>(null);
-  const [shellBusy, setShellBusy] = useState(false);
-  const [appVersion, setAppVersion] = useState("");
-  const [updateState, setUpdateState] = useState<UpdateUiState>({ status: "idle" });
-  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const { shellStatus, shellBusy, refreshShellStatus, toggleShellIntegration } =
+    useShellIntegration(setError, setNotice);
 
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
@@ -179,6 +136,16 @@ export default function App() {
   rowsRef.current = rows;
   const progressRef = useRef(progress);
   progressRef.current = progress;
+
+  const {
+    appVersion,
+    updateState,
+    updateBannerDismissed,
+    setUpdateBannerDismissed,
+    runUpdateCheck,
+    runUpdateDownload,
+    runUpdateInstall,
+  } = useUpdater(settingsRef);
 
   const effectiveTheme =
     settings.theme === "system" ? (systemDark ? "dark" : "light") : settings.theme;
@@ -328,14 +295,6 @@ export default function App() {
     };
   }, [drainLaunchQueue]);
 
-  const refreshShellStatus = useCallback(async () => {
-    try {
-      setShellStatus(await shellIntegrationStatus());
-    } catch (e) {
-      setError(String(e));
-    }
-  }, []);
-
   useEffect(() => {
     void refreshShellStatus();
     void getQueue()
@@ -386,23 +345,6 @@ export default function App() {
     };
   }, [refreshShellStatus, applyDefaults]);
 
-  const toggleShellIntegration = async (enabled: boolean) => {
-    setShellBusy(true);
-    try {
-      setShellStatus(await setShellIntegration(enabled));
-      setNotice(
-        enabled
-          ? "Explorer context menu registered for your user account."
-          : "Explorer context menu registration removed.",
-      );
-    } catch (e) {
-      setError(String(e));
-      void refreshShellStatus();
-    } finally {
-      setShellBusy(false);
-    }
-  };
-
   const changeSettings = async (next: Settings) => {
     settingsRef.current = next;
     setSettings(next);
@@ -419,72 +361,6 @@ export default function App() {
       });
     }
   };
-
-  const runUpdateCheck = useCallback(async (manual: boolean) => {
-    setUpdateState({ status: "checking" });
-    try {
-      const next = await checkForUpdate();
-      setUpdateState(next);
-      if (next.status === "available") setUpdateBannerDismissed(false);
-    } catch (e) {
-      // Auto-check failures stay silent (offline, no release yet);
-      // manual checks report the error in Settings.
-      if (manual) {
-        setUpdateState({ status: "error", message: String(e) });
-      } else {
-        console.warn("MangCopy: update check failed", e);
-        setUpdateState({ status: "idle" });
-      }
-    }
-  }, []);
-
-  const runUpdateDownload = useCallback(async () => {
-    setUpdateState((prev) =>
-      prev.status === "available"
-        ? { status: "downloading", version: prev.version, downloaded: 0, total: null }
-        : prev,
-    );
-    try {
-      await downloadUpdate((downloaded, total) => {
-        setUpdateState((prev) =>
-          prev.status === "downloading" ? { ...prev, downloaded, total } : prev,
-        );
-      });
-      setUpdateState((prev) =>
-        prev.status === "downloading"
-          ? { status: "ready", version: prev.version }
-          : prev,
-      );
-    } catch (e) {
-      setUpdateState({ status: "error", message: String(e) });
-    }
-  }, []);
-
-  const runUpdateInstall = useCallback(async () => {
-    setUpdateState((prev) =>
-      prev.status === "ready" ? { status: "installing", version: prev.version } : prev,
-    );
-    try {
-      // On Windows this exits the app and relaunches after install.
-      await installUpdate();
-    } catch (e) {
-      setUpdateState({ status: "error", message: String(e) });
-    }
-  }, []);
-
-  // Auto-check once per launch, after real settings load, banner only.
-  const autoCheckDoneRef = useRef(false);
-  useEffect(() => {
-    void getVersion().then(setAppVersion).catch(() => setAppVersion(""));
-  }, []);
-  useEffect(() => {
-    if (autoCheckDoneRef.current) return;
-    autoCheckDoneRef.current = true;
-    const timer = window.setTimeout(() => {
-      if (settingsRef.current.autoCheckUpdates) void runUpdateCheck(false);
-    }, 3000);
-    return () => window.clearTimeout(timer);
-  }, [runUpdateCheck]);
 
   const handleEvent = useCallback(
     (event: JobEvent) => {
@@ -975,434 +851,48 @@ export default function App() {
   const failures = report?.outcomes.filter((o) => o.status === "failed") ?? [];
   const canStart = sources.length > 0 && destination.trim().length > 0;
 
+  const copyViewProps = {
+    view, phase, sources, destination, operation, verifyMode, conflictPolicy,
+    rows, progress, paused, conflict, report, dragOver, speed, elapsed, queue,
+    pct, eta, doneCount, failures, canStart, totalSourceSize, sourcesRef,
+    destinationRef, setSources, setDestination, setOperation, setVerifyMode,
+    setConflictPolicy, setPaused, setError, pickFiles, pickFolder,
+    pickDestination, addCurrentToQueue, startWith, handleStartQueue, onCancel,
+    reset,
+  };
+
   return (
     <div className="app">
-      <header className="app-header">
-        <div className="wordmark">
-          <span className="wordmark-mark">
-            <i className="bi bi-copy" aria-hidden />
-          </span>
-          MangCopy
-          <span className="wordmark-sub">fast, verified file copying</span>
-        </div>
-        <div className="header-actions">
-          <button
-            className="icon-btn"
-            title={
-              effectiveTheme === "dark" ? "Switch to light theme" : "Switch to dark theme"
-            }
-            onClick={() =>
-              void changeSettings({
-                ...settingsRef.current,
-                theme: effectiveTheme === "dark" ? "light" : "dark",
-              })
-            }
-          >
-            <i
-              className={effectiveTheme === "dark" ? "bi bi-sun" : "bi bi-moon-stars"}
-              aria-hidden
-            />
-          </button>
-        </div>
-      </header>
-
-      <nav className="app-nav" aria-label="MangCopy views">
-        {(
-          [
-            ["copy", "bi-copy", "Copy"],
-            ["queue", "bi-list-ol", "Queue"],
-            ["history", "bi-clock-history", "History"],
-            ["settings", "bi-gear", "Settings"],
-          ] as [View, string, string][]
-        ).map(([target, icon, label], index) => (
-          <button
-            key={target}
-            className={`nav-tab${view === target ? " active" : ""}`}
-            onClick={() => {
-              setView(target);
-              if (target === "settings") void refreshShellStatus();
-            }}
-            title={`${label} (Ctrl+${index + 1})`}
-            aria-current={view === target ? "page" : undefined}
-          >
-            <i className={`bi ${icon}`} aria-hidden />
-            {label}
-            {target === "queue" && queue.waiting.length > 0 && (
-              <span className="nav-badge tnum">{queue.waiting.length}</span>
-            )}
-            {target === "copy" && phase === "running" && (
-              <span className="nav-running-dot" aria-label="Job running" />
-            )}
-          </button>
-        ))}
-      </nav>
+      <AppHeader
+        view={view}
+        setView={setView}
+        queue={queue}
+        phase={phase}
+        effectiveTheme={effectiveTheme}
+        onToggleTheme={() =>
+          void changeSettings({
+            ...settingsRef.current,
+            theme: effectiveTheme === "dark" ? "light" : "dark",
+          })
+        }
+        onOpenSettings={() => void refreshShellStatus()}
+      />
 
       <main className="app-main">
-        {error && (
-          <div className="error-banner" role="alert">
-            <i className="bi bi-exclamation-octagon-fill" aria-hidden />
-            <span>{error}</span>
-          </div>
-        )}
-
-        {notice && (
-          <div className="notice-banner" role="status">
-            <i className="bi bi-info-circle-fill" aria-hidden />
-            <span>{notice}</span>
-            <button className="banner-dismiss" title="Dismiss" onClick={() => setNotice(null)}>
-              <i className="bi bi-x-lg" aria-hidden />
-            </button>
-          </div>
-        )}
-
-        {updateState.status === "available" && !updateBannerDismissed && view !== "settings" && (
-          <div className="notice-banner" role="status">
-            <i className="bi bi-cloud-arrow-down-fill" aria-hidden />
-            <span>MangCopy {updateState.version} is available.</span>
-            <button className="btn btn-small" onClick={() => setView("settings")}>
-              View update
-            </button>
-            <button
-              className="banner-dismiss"
-              title="Dismiss"
-              onClick={() => setUpdateBannerDismissed(true)}
-            >
-              <i className="bi bi-x-lg" aria-hidden />
-            </button>
-          </div>
-        )}
-
-        {view === "copy" && queue.waiting.length > 0 && phase !== "running" && (
-          <div className="pending-banner" role="status">
-            <i className="bi bi-list-ol" aria-hidden />
-            <span>
-              {queue.waiting.length} job{queue.waiting.length === 1 ? "" : "s"} waiting in
-              the queue.
-            </span>
-            <button className="btn btn-small" onClick={() => setView("queue")}>
-              View queue
-            </button>
-            <button className="btn btn-small" onClick={() => void handleStartQueue()}>
-              Start queue
-            </button>
-          </div>
-        )}
-
-        {view === "copy" && phase === "setup" && (
-          <>
-            <section>
-              <div className="section-label">
-                <span>Sources</span>
-                {sources.length > 0 && (
-                  <span className="section-meta tnum">
-                    {sources.length} item{sources.length === 1 ? "" : "s"} ·{" "}
-                    {humanBytes(totalSourceSize)}
-                  </span>
-                )}
-              </div>
-              <div className={`panel source-box${dragOver ? " drag-over" : ""}`}>
-                {sources.length === 0 ? (
-                  <div className="source-empty">
-                    <i className="bi bi-box-arrow-in-down" aria-hidden />
-                    <div>Drag files or folders here, or add them below.</div>
-                  </div>
-                ) : (
-                  sources.map((s) => (
-                    <div className="list-row" key={s.path}>
-                      <i
-                        className={`bi ${s.isDir ? "bi-folder-fill" : "bi-file-earmark"} row-icon`}
-                        aria-hidden
-                      />
-                      <div className="row-main">
-                        <div className="row-name" title={s.path}>
-                          {s.name}
-                        </div>
-                        <div className="row-sub" title={s.path}>
-                          {parentDir(s.path)}
-                        </div>
-                      </div>
-                      <span className="row-size tnum">{humanBytes(s.size)}</span>
-                      <button
-                        className="row-remove"
-                        title="Remove"
-                        onClick={() => {
-                          const next = sourcesRef.current.filter((x) => x.path !== s.path);
-                          sourcesRef.current = next;
-                          setSources(next);
-                        }}
-                      >
-                        <i className="bi bi-x-lg" aria-hidden />
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
-              <div className="source-actions">
-                <button className="btn btn-small" onClick={() => void pickFiles()}>
-                  <i className="bi bi-file-earmark-plus" aria-hidden /> Add files
-                </button>
-                <button className="btn btn-small" onClick={() => void pickFolder()}>
-                  <i className="bi bi-folder-plus" aria-hidden /> Add folder
-                </button>
-                {sources.length > 0 && (
-                  <button
-                    className="btn btn-small"
-                    onClick={() => {
-                      sourcesRef.current = [];
-                      setSources([]);
-                    }}
-                  >
-                    <i className="bi bi-trash" aria-hidden /> Clear
-                  </button>
-                )}
-              </div>
-            </section>
-
-            <section>
-              <div className="section-label">
-                <span>Destination folder</span>
-              </div>
-              <div className="dest-row">
-                <input
-                  className="text-input"
-                  type="text"
-                  placeholder="Choose where the files go…"
-                  value={destination}
-                  onChange={(e) => {
-                    destinationRef.current = e.target.value;
-                    setDestination(e.target.value);
-                  }}
-                  spellCheck={false}
-                />
-                <button className="btn" onClick={() => void pickDestination()}>
-                  <i className="bi bi-folder2-open" aria-hidden /> Browse
-                </button>
-              </div>
-            </section>
-
-            <section>
-              <div className="options-grid">
-                <div className="option-field">
-                  <label>Operation</label>
-                  <div className="segmented" role="group" aria-label="Operation">
-                    <button
-                      className={operation === "copy" ? "active" : ""}
-                      onClick={() => setOperation("copy")}
-                    >
-                      Copy
-                    </button>
-                    <button
-                      className={operation === "move" ? "active" : ""}
-                      onClick={() => setOperation("move")}
-                    >
-                      Move
-                    </button>
-                  </div>
-                </div>
-                <div className="option-field">
-                  <label htmlFor="verify-select">Verify after copy</label>
-                  <select
-                    id="verify-select"
-                    className="select"
-                    value={verifyMode}
-                    onChange={(e) => setVerifyMode(e.target.value as VerifyMode)}
-                  >
-                    <option value="none">Off</option>
-                    <option value="crc32">CRC32 (fast)</option>
-                    <option value="sha256">SHA-256 (strict)</option>
-                  </select>
-                </div>
-                <div className="option-field">
-                  <label htmlFor="conflict-select">If destination exists</label>
-                  <select
-                    id="conflict-select"
-                    className="select"
-                    value={conflictPolicy}
-                    onChange={(e) => setConflictPolicy(e.target.value as ConflictPolicy)}
-                  >
-                    <option value="ask">Ask me</option>
-                    <option value="overwrite">Overwrite</option>
-                    <option value="skip">Skip</option>
-                    <option value="rename">Rename (keep both)</option>
-                  </select>
-                </div>
-              </div>
-            </section>
-          </>
-        )}
-
-        {view === "copy" && phase !== "setup" && (
-          <>
-            {phase === "running" && (
-              <section className="panel progress-panel">
-                <div className="progress-top">
-                  <span className="progress-pct tnum">{pct.toFixed(pct >= 100 ? 0 : 1)}%</span>
-                  <span className="progress-state">
-                    {conflict
-                      ? "Waiting for your decision…"
-                      : paused
-                        ? "Paused"
-                        : operation === "move"
-                          ? "Moving…"
-                          : "Copying…"}
-                  </span>
-                </div>
-                <div className="progress-track">
-                  <div
-                    className={`progress-fill${paused ? " paused" : ""}`}
-                    style={{ width: `${pct}%` }}
-                  />
-                </div>
-                <div className="progress-current" title={progress.currentFile ?? undefined}>
-                  {progress.currentFile ? (
-                    <>
-                      <span className="muted">Current: </span>
-                      {baseName(progress.currentFile)}
-                      {progress.fileBytesTotal > 0 && (
-                        <span className="muted tnum">
-                          {" "}
-                          ({humanBytes(progress.fileBytesDone)} /{" "}
-                          {humanBytes(progress.fileBytesTotal)})
-                        </span>
-                      )}
-                    </>
-                  ) : (
-                    <span className="muted">Preparing…</span>
-                  )}
-                </div>
-                <div className="stats-grid">
-                  <div>
-                    <div className="stat-label">Speed</div>
-                    <div className="stat-value tnum">{paused ? "—" : humanSpeed(speed)}</div>
-                  </div>
-                  <div>
-                    <div className="stat-label">Remaining</div>
-                    <div className="stat-value tnum">
-                      {eta === null ? "—" : formatDuration(eta)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="stat-label">Elapsed</div>
-                    <div className="stat-value tnum">{formatDuration(elapsed)}</div>
-                  </div>
-                  <div>
-                    <div className="stat-label">Files</div>
-                    <div className="stat-value tnum">
-                      {doneCount} / {rows.length}
-                    </div>
-                  </div>
-                </div>
-              </section>
-            )}
-
-            {phase === "done" && report && (
-              <section className="panel summary-panel">
-                <div
-                  className={`summary-title ${
-                    report.cancelled
-                      ? "bad"
-                      : failures.length > 0
-                        ? "warn"
-                        : "ok"
-                  }`}
-                >
-                  <i
-                    className={`bi ${
-                      report.cancelled
-                        ? "bi-slash-circle-fill"
-                        : failures.length > 0
-                          ? "bi-exclamation-triangle-fill"
-                          : "bi-check-circle-fill"
-                    }`}
-                    aria-hidden
-                  />
-                  {report.cancelled
-                    ? "Job cancelled"
-                    : failures.length > 0
-                      ? "Finished with problems"
-                      : "Finished successfully"}
-                </div>
-                <div className="summary-counts tnum">
-                  <span>
-                    <b>
-                      {report.outcomes.filter(
-                        (o) => o.status === "copied" || o.status === "moved",
-                      ).length}
-                    </b>{" "}
-                    {operation === "move" ? "moved" : "copied"}
-                  </span>
-                  <span>
-                    <b>{report.outcomes.filter((o) => o.status === "skipped").length}</b>{" "}
-                    skipped
-                  </span>
-                  <span>
-                    <b>{failures.length}</b> failed
-                  </span>
-                  {verifyMode !== "none" && (
-                    <span>
-                      <b>{report.outcomes.filter((o) => o.verified === true).length}</b>{" "}
-                      verified
-                    </span>
-                  )}
-                  <span>
-                    <b>{humanBytes(report.bytesDone)}</b> in{" "}
-                    {formatDuration(report.elapsedMs / 1000)}
-                  </span>
-                </div>
-              </section>
-            )}
-
-            <section>
-              <div className="section-label">
-                <span>Files</span>
-                <span className="section-meta tnum">
-                  {humanBytes(progress.bytesDone)} / {humanBytes(progress.bytesTotal)}
-                </span>
-              </div>
-              <div className="panel file-list">
-                {rows.map((row, i) => (
-                  <div
-                    className={`list-row${
-                      progress.currentFile === row.source && phase === "running"
-                        ? " active"
-                        : ""
-                    }`}
-                    key={`${row.source}-${i}`}
-                  >
-                    <i
-                      className={`bi ${STATUS_ICON[row.status]} status-icon status-${row.status}`}
-                      aria-hidden
-                    />
-                    <div className="row-main">
-                      <div className="row-name" title={row.source}>
-                        {baseName(row.source)}
-                      </div>
-                      {row.note ? (
-                        <div
-                          className={`row-note${row.status === "skipped" ? " warn" : ""}`}
-                          title={row.note}
-                        >
-                          {row.note}
-                        </div>
-                      ) : (
-                        <div className="row-sub" title={row.destination}>
-                          {parentDir(row.destination)}
-                        </div>
-                      )}
-                    </div>
-                    {row.verified === true && <span className="verified-badge">verified</span>}
-                    <span className="row-size tnum">{humanBytes(row.size)}</span>
-                  </div>
-                ))}
-                {rows.length === 0 && (
-                  <div className="source-empty">
-                    <div>No files in this job.</div>
-                  </div>
-                )}
-              </div>
-            </section>
-          </>
-        )}
+        <AppBanners
+          error={error}
+          notice={notice}
+          setNotice={setNotice}
+          updateState={updateState}
+          updateBannerDismissed={updateBannerDismissed}
+          setUpdateBannerDismissed={setUpdateBannerDismissed}
+          view={view}
+          setView={setView}
+          queue={queue}
+          phase={phase}
+          handleStartQueue={handleStartQueue}
+        />
+        {view === "copy" && <CopyView {...copyViewProps} />}
 
         {view === "queue" && (
           <QueueView
@@ -1462,109 +952,7 @@ export default function App() {
 
       {(view === "copy" || phase === "running") && (
       <footer className="app-footer">
-        {view === "copy" && phase === "setup" && (
-          <>
-            <span className="footer-hint">
-              {canStart
-                ? `${operation === "move" ? "Move" : "Copy"} ${sources.length} item${
-                    sources.length === 1 ? "" : "s"
-                  } (${humanBytes(totalSourceSize)}) to ${destination}${
-                    queue.waiting.length > 0
-                      ? " · Start runs the oldest queued job first"
-                      : ""
-                  }`
-                : "Add sources and choose a destination to begin."}
-            </span>
-            <div className="footer-actions">
-              <button
-                className="btn"
-                disabled={!canStart}
-                onClick={() => void addCurrentToQueue()}
-              >
-                <i className="bi bi-list-ol" aria-hidden /> Add to queue
-              </button>
-              {canStart ? (
-                <button
-                  className="btn btn-primary btn-start"
-                  onClick={() => void startWith(sources.map((s) => s.path))}
-                >
-                  <i className="bi bi-play-fill" aria-hidden /> Start
-                </button>
-              ) : (
-                <button
-                  className="btn btn-primary btn-start"
-                  disabled={queue.waiting.length === 0}
-                  onClick={() => void handleStartQueue()}
-                >
-                  <i className="bi bi-play-fill" aria-hidden /> Start queue
-                </button>
-              )}
-            </div>
-          </>
-        )}
-
-        {phase === "running" && (
-          <>
-            <span className="footer-hint tnum">
-              {humanBytes(progress.bytesDone)} of {humanBytes(progress.bytesTotal)}
-              {paused ? " · paused" : ""}
-            </span>
-            <div className="footer-actions">
-              <button
-                className="btn"
-                onClick={() => {
-                  if (paused) {
-                    void resumeJob();
-                    setPaused(false);
-                  } else {
-                    void pauseJob();
-                    setPaused(true);
-                  }
-                }}
-              >
-                <i className={`bi ${paused ? "bi-play-fill" : "bi-pause-fill"}`} aria-hidden />
-                {paused ? "Resume" : "Pause"}
-              </button>
-              <button className="btn btn-danger" onClick={() => void onCancel()}>
-                <i className="bi bi-stop-fill" aria-hidden /> Cancel
-              </button>
-            </div>
-          </>
-        )}
-
-        {view === "copy" && phase === "done" && (
-          <>
-            <span className="footer-hint">
-              {failures.length > 0
-                ? `${failures.length} file${failures.length === 1 ? "" : "s"} failed — retry sends only those.`
-                : "All done."}
-            </span>
-            <div className="footer-actions">
-              {failures.length > 0 && (
-                <button
-                  className="btn"
-                  onClick={() => void startWith(failures.map((f) => f.source), "retry")}
-                >
-                  <i className="bi bi-arrow-clockwise" aria-hidden /> Retry failed
-                </button>
-              )}
-              <button
-                className="btn"
-                onClick={() => void openDestination(destination).catch((e) => setError(String(e)))}
-              >
-                <i className="bi bi-folder2-open" aria-hidden /> Open destination
-              </button>
-              {queue.waiting.length > 0 && (
-                <button className="btn" onClick={() => void handleStartQueue()}>
-                  <i className="bi bi-play-fill" aria-hidden /> Start next in queue
-                </button>
-              )}
-              <button className="btn btn-primary" onClick={reset}>
-                <i className="bi bi-plus-lg" aria-hidden /> New job
-              </button>
-            </div>
-          </>
-        )}
+        <CopyFooter {...copyViewProps} />
       </footer>
       )}
 
