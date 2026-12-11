@@ -7,7 +7,7 @@ Explorer pain points: a job never aborts because of one locked file, copies
 can pause and resume mid-file, and every copied file can be verified by
 checksum so you *know* the copy is intact.
 
-> **Status: v0.9.0 — TeraCopy-style progress view.** Compact/expanded progress with job sidebar, per-file hashes, skip-file, unattended mode, on-finish actions (close/sleep/shutdown), completion sound + toast notification with Test buttons in Settings. Parallel small-file copy (files under 8 MiB, worker pool). Compact classic menu bar UI. File/Edit/View/Tools/Help
+> **Status: v0.9.1 — TeraCopy-style progress view.** Compact/expanded progress with job sidebar, per-file hashes, skip-file, unattended mode, on-finish actions (close/sleep/shutdown), completion sound + toast notification with Test buttons in Settings. Parallel small-file copy (files under 8 MiB, worker pool). Compact classic menu bar UI. File/Edit/View/Tools/Help
 > menus, operation auto-detected from Ctrl+C/Ctrl+X. Optional resident tray
 > mode intercepts Ctrl+V in Explorer (and on the desktop) when the clipboard
 > holds files, opening MangCopy's paste dialog instead of the default
@@ -16,7 +16,7 @@ checksum so you *know* the copy is intact.
 > Job queue, history, settings, and Explorer shell integration (right-click
 > **Copy/Move with MangCopy...** and **Paste with MangCopy**; per-user
 > registration toggle, no admin needed; on Windows 11 the entries live
-> under "Show more options") are in. The engine is tested (108 tests,
+> under "Show more options") are in. The engine is tested (109 tests,
 > clippy clean, 5 GiB copy with SHA-256 verification proven). Version tags
 > publish a GitHub Release with the versioned NSIS installer
 > (`MangCopy_<version>_x64-setup.exe`, with Terms & Conditions), portable
