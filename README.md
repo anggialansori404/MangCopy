@@ -1,0 +1,60 @@
+# MangCopy
+
+**Fast, reliable file copying for Windows — pause/resume, error recovery, and checksum verification. Written in Rust.**
+
+MangCopy is a TeraCopy-style copy/move utility that fixes the classic Windows
+Explorer pain points: a job never aborts because of one locked file, copies
+can pause and resume mid-file, and every copied file can be verified by
+checksum so you *know* the copy is intact.
+
+> **Status: planning.** The architecture and build plan are locked in
+> [PLAN.md](PLAN.md); Phase 1 (the copy engine) is next. No release yet.
+
+## Planned features
+
+- **Copy/move engine** — buffered async copy with dynamic buffer sizing;
+  same-volume move is an instant rename, cross-volume move copies then
+  deletes the source. Long paths (>260 chars) supported.
+- **Pause / resume / cancel** per job, including mid-file pause. Multiple
+  jobs queue up and run sequentially.
+- **Error recovery** — a locked, missing, or unreadable file never aborts
+  the job: it's logged, skipped, and offered for retry at the end.
+- **Conflict handling** — overwrite / skip / rename / keep both, with
+  "apply to all".
+- **Verification** — optional post-copy checksum check (CRC32 fast mode,
+  SHA-256 strict mode), plus a test mode that verifies existing files
+  against a hash list without copying.
+- **Copy dialog** — overall and per-file progress, live speed, ETA, and a
+  per-file status list (pending / copying / done / skipped / failed /
+  verified).
+- **Shell integration** — Explorer context menu ("Copy with MangCopy",
+  "Move with MangCopy", "Verify with MangCopy"), drag & drop, and an
+  optional, reversible default-copy-handler replacement.
+- **History & settings** — persistent job history; verification mode,
+  buffer size, conflict defaults, and theme are configurable.
+
+## Tech stack
+
+- **Rust** backend — the copy engine is a pure library crate with no UI
+  dependency; it emits progress events and accepts pause/resume/cancel
+  commands over channels.
+- **Tauri v2** shell with a **React + TypeScript** frontend.
+- Windows 11 target; installer (NSIS) built on GitHub Actions.
+
+## Build plan
+
+Work proceeds in verified phases — each phase ends with tests passing plus
+one real end-to-end copy demonstrating it:
+
+1. Engine crate + CLI harness (copy/move/pause/resume, error-skip,
+   CRC32 + SHA-256 verify, long paths)
+2. Tauri app + copy dialog UI
+3. Job queue, history, settings
+4. Shell integration (context menu, drag & drop, default handler)
+5. Polish, themes, NSIS installer, release builds
+
+Full specification and acceptance criteria: [PLAN.md](PLAN.md).
+
+## License
+
+[MIT](LICENSE)
