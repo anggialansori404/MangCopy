@@ -172,6 +172,95 @@ pub fn choose_shell_window(candidates: &[ShellWindowCandidate]) -> Option<usize>
     None
 }
 
+/// What the worker does after swallowing a Ctrl+V.
+///
+/// Regression (v0.6.1): an unresolved destination re-injected Ctrl+V,
+/// so when folder resolution (or the clipboard read) failed, the GUI
+/// never appeared at all — copy and cut both silently became default
+/// Windows paste, even single-tab. The GUI must appear whenever the
+/// clipboard files were read; only an unreadable clipboard hands the
+/// paste back to Windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasteOutcome {
+    /// Open MangCopy with the sources loaded. `Some(folder)` is the
+    /// resolved destination; `None` is the needs-setup state — the
+    /// user picks the destination in the dialog. Never a guess.
+    ShowGui { destination: Option<String> },
+    /// Clipboard files could not be read at all: re-inject Ctrl+V
+    /// so Explorer performs its default paste.
+    Reinject,
+}
+
+pub fn paste_outcome(sources_count: usize, destination: Option<String>) -> PasteOutcome {
+    if sources_count == 0 {
+        PasteOutcome::Reinject
+    } else {
+        PasteOutcome::ShowGui { destination }
+    }
+}
+
+/// Format epoch milliseconds as `YYYY-MM-DD HH:MM:SS.mmmZ` (UTC)
+/// for the diagnostic intercept log. Pure civil-date conversion; no
+/// chrono dependency for one log file.
+pub fn format_log_timestamp(epoch_ms: i64) -> String {
+    let total_seconds = epoch_ms.div_euclid(1000);
+    let millis = epoch_ms.rem_euclid(1000);
+    let days = total_seconds.div_euclid(86_400);
+    let secs_of_day = total_seconds.rem_euclid(86_400);
+    let (hour, minute, second) = (
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60,
+    );
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Convert a `file:///` URL to a Windows path, percent-decoding.
+/// Pure; unit-tested.
+pub fn file_url_to_path(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("file:///")?;
+    let decoded = percent_decode(rest);
+    let path = decoded.replace('/', "\\");
+    // Drive-letter paths only; anything else is not a folder we
+    // can paste into (UNC file://host/share has no third slash
+    // and is rejected by the prefix check above).
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3 && bytes[1] == b':' && bytes[2] == b'\\' {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(value) = u8::from_str_radix(hex, 16) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +436,77 @@ mod tests {
         ];
         assert_eq!(choose_shell_window(&candidates), Some(2));
         assert_eq!(choose_shell_window(&[]), None);
+    }
+
+    #[test]
+    fn gui_shows_when_files_read_even_without_destination() {
+        // v0.6.1 regression: unresolved destination must open the
+        // GUI in needs-setup state, not silently default-paste.
+        assert_eq!(
+            paste_outcome(3, None),
+            PasteOutcome::ShowGui { destination: None }
+        );
+        assert_eq!(
+            paste_outcome(1, Some("D:\\Software\\Utilitas".to_string())),
+            PasteOutcome::ShowGui {
+                destination: Some("D:\\Software\\Utilitas".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn reinjects_only_when_clipboard_unreadable() {
+        assert_eq!(paste_outcome(0, None), PasteOutcome::Reinject);
+        assert_eq!(
+            paste_outcome(0, Some("D:\\Software\\Utilitas".to_string())),
+            PasteOutcome::Reinject
+        );
+    }
+
+    #[test]
+    fn ambiguous_tabs_still_show_gui_needs_setup() {
+        // Ambiguous tab choice -> no destination -> GUI needs-setup,
+        // never a guessed folder and never a silent default paste.
+        let candidates = vec![
+            candidate(false, true, "C:\\Users\\anggi\\Downloads"),
+            candidate(false, true, "D:\\Software\\Utilitas"),
+        ];
+        let destination =
+            choose_shell_window(&candidates).and_then(|index| candidates[index].path.clone());
+        assert_eq!(destination, None);
+        assert_eq!(
+            paste_outcome(2, destination),
+            PasteOutcome::ShowGui { destination: None }
+        );
+    }
+
+    #[test]
+    fn log_timestamp_formatting() {
+        assert_eq!(format_log_timestamp(0), "1970-01-01 00:00:00.000Z");
+        // 2026-12-11 15:07:16.123 WIB = 08:07:16.123 UTC.
+        assert_eq!(
+            format_log_timestamp(1_796_976_436_123),
+            "2026-12-11 08:07:16.123Z"
+        );
+        assert_eq!(
+            format_log_timestamp(1_796_976_436_000),
+            "2026-12-11 08:07:16.000Z"
+        );
+    }
+
+    #[test]
+    fn file_url_fallback_paths() {
+        assert_eq!(
+            file_url_to_path("file:///D:/Software/Utilitas"),
+            Some("D:\\Software\\Utilitas".to_string())
+        );
+        assert_eq!(
+            file_url_to_path("file:///C:/Users/anggi/My%20Docs"),
+            Some("C:\\Users\\anggi\\My Docs".to_string())
+        );
+        assert_eq!(file_url_to_path("https://example.com/"), None);
+        assert_eq!(file_url_to_path("file://host/share"), None);
+        assert_eq!(file_url_to_path(""), None);
     }
 
     #[test]

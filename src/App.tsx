@@ -209,9 +209,11 @@ export default function App() {
       setError(job.error);
       setNotice(
         noticeText ??
-          (job.sources.length > 0 || job.destinationDir
-            ? "Job loaded from Explorer — review it and press Start."
-            : null),
+          (job.sources.length > 0 && !job.destinationDir
+            ? "Paste loaded — choose a destination folder, then press Start."
+            : job.sources.length > 0 || job.destinationDir
+              ? "Job loaded from Explorer — review it and press Start."
+              : null),
       );
       setView("copy");
       setPhase("setup");
@@ -251,8 +253,12 @@ export default function App() {
         // it replaces an idle setup view instead of queueing behind
         // it, so the dialog always shows the folder just pasted into
         // rather than a retained destination from an earlier job.
+        // An intercepted paste whose destination could not be
+        // resolved (paste flag, no destination) is just as explicit:
+        // it loads in needs-setup state for the user to pick a
+        // folder, instead of queueing invisibly behind retained work.
         const readyPasteJob =
-          job.sources.length > 0 && Boolean(job.destinationDir);
+          job.sources.length > 0 && (Boolean(job.destinationDir) || job.paste);
         const canLoad =
           phaseRef.current !== "running" &&
           ((readyPasteJob && queueRef.current.waiting.length === 0) ||

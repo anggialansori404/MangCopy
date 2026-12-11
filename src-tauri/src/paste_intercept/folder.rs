@@ -12,7 +12,20 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{IsChild, IsWindowVisible};
 
-use super::decision::{choose_shell_window, ShellWindowCandidate};
+use super::decision::{choose_shell_window, file_url_to_path, ShellWindowCandidate};
+
+/// Folder-resolution diagnostics for the intercept log.
+#[derive(Debug, Default)]
+pub(super) struct FolderDiag {
+    /// Total IShellWindows entries enumerated.
+    pub shell_windows: i32,
+    /// Entries whose frame HWND matched the foreground window.
+    pub candidates: usize,
+    /// Matching entries with a visible shell view (active tab).
+    pub visible_views: usize,
+    /// Matching entries that yielded a filesystem path.
+    pub with_path: usize,
+}
 
 /// Resolve the filesystem folder shown by the Explorer window with
 /// the given HWND, via the documented IShellWindows COM API.
@@ -20,13 +33,20 @@ use super::decision::{choose_shell_window, ShellWindowCandidate};
 /// Windows 11 tabs share one frame HWND, so every matching entry
 /// is collected and the active tab (visible shell view) is chosen
 /// via [`choose_shell_window`]; an ambiguous match resolves to
-/// `None` and the caller falls back to default Windows paste
+/// `None` and the caller opens the GUI in needs-setup state
 /// instead of guessing a folder.
-pub(super) fn explorer_folder_for_hwnd(target_hwnd: isize) -> Option<String> {
+pub(super) fn explorer_folder_for_hwnd(target_hwnd: isize) -> (Option<String>, FolderDiag) {
+    let mut diag = FolderDiag::default();
     unsafe {
-        let shell_windows: IShellWindows =
-            CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
-        let count = shell_windows.Count().ok()?;
+        let Ok(shell_windows) =
+            CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL)
+        else {
+            return (None, diag);
+        };
+        let Ok(count) = shell_windows.Count() else {
+            return (None, diag);
+        };
+        diag.shell_windows = count;
         let mut candidates: Vec<ShellWindowCandidate> = Vec::new();
         for index in 0..count {
             let Ok(dispatch) = shell_windows.Item(&VARIANT::from(index)) else {
@@ -42,15 +62,7 @@ pub(super) fn explorer_folder_for_hwnd(target_hwnd: isize) -> Option<String> {
             if !hwnd_matches {
                 continue;
             }
-            let path = (|| -> Option<String> {
-                let document = browser.Document().ok()?;
-                let view: IShellFolderViewDual = document.cast().ok()?;
-                let folder: Folder = view.Folder().ok()?;
-                let item = folder.cast::<Folder2>().ok()?.Self_().ok()?;
-                let path: BSTR = item.Path().ok()?;
-                let path = path.to_string();
-                (!path.is_empty()).then_some(path)
-            })();
+            let path = folder_path(&browser).or_else(|| location_url_path(&browser));
             candidates.push(ShellWindowCandidate {
                 hwnd_matches,
                 view_visible: shell_view_visible(&dispatch, target_hwnd),
@@ -61,18 +73,35 @@ pub(super) fn explorer_folder_for_hwnd(target_hwnd: isize) -> Option<String> {
                 path,
             });
         }
+        diag.candidates = candidates.len();
+        diag.visible_views = candidates.iter().filter(|c| c.view_visible).count();
+        diag.with_path = candidates.iter().filter(|c| c.path.is_some()).count();
         let chosen = choose_shell_window(&candidates);
-        eprintln!(
-            "MangCopy: Ctrl+V intercept: {} shell window(s) match foreground HWND, \
-             {} with visible view; chosen destination: {}",
-            candidates.len(),
-            candidates.iter().filter(|c| c.view_visible).count(),
-            chosen
-                .and_then(|index| candidates[index].path.as_deref())
-                .unwrap_or("<unresolved>")
-        );
-        chosen.and_then(|index| candidates[index].path.clone())
+        (
+            chosen.and_then(|index| candidates[index].path.clone()),
+            diag,
+        )
     }
+}
+
+/// Folder path via Document → IShellFolderViewDual → Folder2.
+fn folder_path(browser: &IWebBrowserApp) -> Option<String> {
+    unsafe {
+        let document = browser.Document().ok()?;
+        let view: IShellFolderViewDual = document.cast().ok()?;
+        let folder: Folder = view.Folder().ok()?;
+        let item = folder.cast::<Folder2>().ok()?.Self_().ok()?;
+        let path: BSTR = item.Path().ok()?;
+        let path = path.to_string();
+        (!path.is_empty()).then_some(path)
+    }
+}
+
+/// Fallback: `IWebBrowserApp::LocationURL` is a `file:///` URL for
+/// filesystem folders. Only used when the Document path fails.
+fn location_url_path(browser: &IWebBrowserApp) -> Option<String> {
+    let url = unsafe { browser.LocationURL().ok()? }.to_string();
+    file_url_to_path(&url)
 }
 
 /// Is this shell-window entry the active tab of the foreground

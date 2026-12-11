@@ -29,8 +29,20 @@ const VK_MENU: i32 = 0x12;
 const VK_LWIN: i32 = 0x5B;
 const VK_RWIN: i32 = 0x5C;
 
-pub(crate) enum WorkerMsg {
-    Intercept { hwnd: isize, kind: ForegroundKind },
+pub(super) enum WorkerMsg {
+    Intercept {
+        hwnd: isize,
+        kind: ForegroundKind,
+        signal: super::clipboard::ClipboardSignal,
+    },
+    /// A Ctrl+V candidate that passed through (wrong foreground or
+    /// no files signal): logged by the worker so a silent
+    /// non-intercept is diagnosable from intercept.log. Sent via
+    /// channel so the hook callback never does file IO.
+    CandidatePassed {
+        kind: ForegroundKind,
+        signal: super::clipboard::ClipboardSignal,
+    },
     Stop,
 }
 
@@ -114,8 +126,13 @@ fn hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         }
 
         let (hwnd, kind) = foreground_kind();
-        let clipboard_has_files = super::clipboard::clipboard_advertises_files();
-        if decide(&event, kind, clipboard_has_files) != Decision::Intercept {
+        let signal = super::clipboard::clipboard_signal();
+        if decide(&event, kind, signal.has_files()) != Decision::Intercept {
+            // Log why (via the worker; no file IO in the callback),
+            // then let default paste proceed untouched.
+            if let Some(tx) = worker_tx().try_lock().ok().and_then(|slot| slot.clone()) {
+                let _ = tx.send(WorkerMsg::CandidatePassed { kind, signal });
+            }
             return CallNextHookEx(None, code, wparam, lparam);
         }
 
@@ -125,7 +142,7 @@ fn hook_proc_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             .try_lock()
             .ok()
             .and_then(|slot| slot.clone())
-            .map(|tx| tx.send(WorkerMsg::Intercept { hwnd, kind }).is_ok())
+            .map(|tx| tx.send(WorkerMsg::Intercept { hwnd, kind, signal }).is_ok())
             .unwrap_or(false);
         if sent {
             // Swallow the keystroke; the worker opens MangCopy or
@@ -165,7 +182,7 @@ impl Handle {
     }
 }
 
-pub fn start<F>(on_paste: F) -> Result<Handle, String>
+pub fn start<F>(on_paste: F, log: super::log::InterceptLog) -> Result<Handle, String>
 where
     F: Fn(LaunchJobDto) + Send + 'static,
 {
@@ -234,7 +251,7 @@ where
         }
     };
 
-    let worker_thread = std::thread::spawn(move || super::run_worker(rx, on_paste));
+    let worker_thread = std::thread::spawn(move || super::run_worker(rx, on_paste, log));
 
     Ok(Handle {
         hook_thread: Some(hook_thread),

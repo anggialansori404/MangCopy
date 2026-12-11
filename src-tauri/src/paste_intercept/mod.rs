@@ -11,17 +11,21 @@
 //! - The hook callback is fast and panic-proof; any doubt or error
 //!   passes the keystroke through to default Windows paste.
 //! - Only the Ctrl+V decision itself is ever examined. No other
-//!   keystroke is recorded, logged, or stored.
+//!   keystroke is recorded, logged, or stored. The decision itself
+//!   is appended to `intercept.log` in the app-data dir.
 //! - If the target folder cannot be resolved after swallowing the
-//!   keystroke, Ctrl+V is re-injected (the hook ignores injected
-//!   events) so the user still gets the default paste. A paste is
-//!   never lost.
+//!   keystroke, the GUI still opens with sources loaded and an
+//!   empty destination (needs-setup); a destination is never
+//!   guessed. Ctrl+V is re-injected (the hook ignores injected
+//!   events) only when the clipboard files cannot be read at all,
+//!   so a paste is never lost.
 //! - Cut-paste (clipboard drop effect = move) presets a Move job and
 //!   clears the clipboard after it completes successfully, matching
 //!   Explorer. The job itself never auto-starts; the user presses
 //!   Start as with every other launch.
 
 mod decision;
+mod log;
 
 #[cfg(windows)]
 mod clipboard;
@@ -32,9 +36,9 @@ mod hook;
 
 #[allow(unused_imports)] // re-exported public API; hook uses decision:: directly
 pub use decision::{
-    choose_shell_window, classify_window_class, decide, is_ctrl_v_candidate, parse_drop_effect,
-    Decision, DropEffect, ForegroundKind, KeyEvent, ShellWindowCandidate, DROPEFFECT_COPY,
-    DROPEFFECT_MOVE, VK_V,
+    choose_shell_window, classify_window_class, decide, file_url_to_path, is_ctrl_v_candidate,
+    parse_drop_effect, paste_outcome, Decision, DropEffect, ForegroundKind, KeyEvent, PasteOutcome,
+    ShellWindowCandidate, DROPEFFECT_COPY, DROPEFFECT_MOVE, VK_V,
 };
 
 use crate::launch::LaunchJobDto;
@@ -54,18 +58,25 @@ impl InterceptHandle {
 }
 
 /// Start intercepting. `on_paste` is called on the worker thread with
-/// a fully resolved paste job (clipboard sources, destination folder,
-/// copy/move preset) whenever Ctrl+V is intercepted.
+/// a paste job (clipboard sources, destination folder when resolved,
+/// copy/move preset) whenever Ctrl+V is intercepted. Decisions are
+/// appended to `log_path` (app-data `intercept.log`) when given.
 #[cfg(windows)]
-pub fn start<F>(on_paste: F) -> Result<InterceptHandle, String>
+pub fn start<F>(
+    on_paste: F,
+    log_path: Option<std::path::PathBuf>,
+) -> Result<InterceptHandle, String>
 where
     F: Fn(LaunchJobDto) + Send + 'static,
 {
-    hook::start(on_paste).map(|inner| InterceptHandle { inner })
+    hook::start(on_paste, log::InterceptLog::new(log_path)).map(|inner| InterceptHandle { inner })
 }
 
 #[cfg(not(windows))]
-pub fn start<F>(_on_paste: F) -> Result<InterceptHandle, String>
+pub fn start<F>(
+    _on_paste: F,
+    _log_path: Option<std::path::PathBuf>,
+) -> Result<InterceptHandle, String>
 where
     F: Fn(LaunchJobDto) + Send + 'static,
 {
@@ -96,78 +107,112 @@ use hook::WorkerMsg;
 use std::path::Path;
 
 #[cfg(windows)]
-pub(super) fn run_worker<F>(rx: Receiver<WorkerMsg>, on_paste: F)
+fn run_worker<F>(rx: Receiver<WorkerMsg>, on_paste: F, log: log::InterceptLog)
 where
     F: Fn(LaunchJobDto),
 {
+    log.write("intercept worker started (hook installed)");
     // COM apartment for IShellWindows folder resolution.
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     while let Ok(message) = rx.recv() {
         match message {
             WorkerMsg::Stop => break,
-            WorkerMsg::Intercept { hwnd, kind } => {
-                let result =
-                    catch_unwind(AssertUnwindSafe(|| handle_intercept(hwnd, kind, &on_paste)));
+            WorkerMsg::CandidatePassed { kind, signal } => {
+                log.write(&format!(
+                    "ctrl+v passed through: foreground={kind:?} \
+                     clipboard hdrop={} idlist={}",
+                    signal.hdrop, signal.idlist
+                ));
+            }
+            WorkerMsg::Intercept { hwnd, kind, signal } => {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    handle_intercept(hwnd, kind, signal, &on_paste, &log)
+                }));
                 if result.is_err() {
                     // Never lose a paste to a worker panic.
+                    log.write("intercept worker panicked; re-injecting ctrl+v");
                     clipboard::reinject_ctrl_v();
                 }
             }
         }
     }
+    log.write("intercept worker stopped (hook removed)");
     if com.is_ok() {
         unsafe { CoUninitialize() };
     }
 }
 
 #[cfg(windows)]
-fn handle_intercept<F>(hwnd: isize, kind: ForegroundKind, on_paste: &F)
-where
+fn handle_intercept<F>(
+    hwnd: isize,
+    kind: ForegroundKind,
+    signal: clipboard::ClipboardSignal,
+    on_paste: &F,
+    log: &log::InterceptLog,
+) where
     F: Fn(LaunchJobDto),
 {
-    // Read the clipboard first: if the file list cannot be read
-    // (cut clipboards are delayed-rendered and the read can race
-    // Explorer), give the paste back to Windows instead of
-    // silently dropping a swallowed keystroke.
-    let (sources, effect) = clipboard::read_clipboard_files_and_effect();
-    if sources.is_empty() {
-        eprintln!(
-            "MangCopy: Ctrl+V intercept: clipboard file list unreadable; \
-             falling back to default Windows paste"
-        );
-        clipboard::reinject_ctrl_v();
-        return;
+    log.write(&format!(
+        "ctrl+v intercepted: foreground={kind:?} clipboard hdrop={} idlist={}",
+        signal.hdrop, signal.idlist
+    ));
+
+    // Read the clipboard first: only an unreadable file list hands
+    // the paste back to Windows. Everything else opens the GUI.
+    let read = clipboard::read_clipboard_files_and_effect();
+    log.write(&format!(
+        "clipboard read: {} source(s) (clipboard-win={}, direct={}), effect={}",
+        read.paths.len(),
+        read.via_clipboard_win,
+        read.via_direct,
+        read.effect.operation()
+    ));
+
+    let (folder, diag) = match kind {
+        ForegroundKind::ExplorerFolder => {
+            let (folder, diag) = folder::explorer_folder_for_hwnd(hwnd);
+            (folder, Some(diag))
+        }
+        ForegroundKind::Desktop => (folder::desktop_folder(), None),
+        ForegroundKind::Other => (None, None),
+    };
+    let destination = folder.filter(|path| Path::new(path).is_dir());
+    if let Some(diag) = diag {
+        log.write(&format!(
+            "folder resolution: shell_windows={} candidates={} \
+             visible_views={} with_path={} destination={}",
+            diag.shell_windows,
+            diag.candidates,
+            diag.visible_views,
+            diag.with_path,
+            destination.as_deref().unwrap_or("<unresolved>")
+        ));
     }
 
-    let folder = match kind {
-        ForegroundKind::ExplorerFolder => folder::explorer_folder_for_hwnd(hwnd),
-        ForegroundKind::Desktop => folder::desktop_folder(),
-        ForegroundKind::Other => None,
-    };
-    let Some(folder) = folder.filter(|path| Path::new(path).is_dir()) else {
-        // Could not resolve a real folder (This PC, search
-        // results, Recycle Bin, ambiguous tabs, ...): give the
-        // paste back to Windows rather than guessing a folder.
-        // The hook ignores injected events, so this cannot loop.
-        eprintln!(
-            "MangCopy: Ctrl+V intercept: destination folder unresolved; \
-             falling back to default Windows paste"
-        );
-        clipboard::reinject_ctrl_v();
-        return;
-    };
-
-    eprintln!(
-        "MangCopy: Ctrl+V intercept: {} source(s), effect {}, destination {folder}",
-        sources.len(),
-        effect.operation()
-    );
-    on_paste(LaunchJobDto {
-        sources,
-        destination_dir: Some(folder),
-        operation: Some(effect.operation().to_string()),
-        paste: false,
-        error: None,
-        queue_front: false,
-    });
+    match paste_outcome(read.paths.len(), destination) {
+        PasteOutcome::Reinject => {
+            log.write(
+                "outcome: clipboard unreadable; re-injecting ctrl+v \
+                 for default Windows paste",
+            );
+            clipboard::reinject_ctrl_v();
+        }
+        PasteOutcome::ShowGui { destination } => {
+            match &destination {
+                Some(folder) => log.write(&format!("outcome: gui destination={folder}")),
+                None => log.write(
+                    "outcome: gui needs-setup (destination unresolved; \
+                     user picks folder, never guessed)",
+                ),
+            }
+            on_paste(LaunchJobDto {
+                sources: read.paths,
+                destination_dir: destination,
+                operation: Some(read.effect.operation().to_string()),
+                paste: true,
+                error: None,
+                queue_front: false,
+            });
+        }
+    }
 }

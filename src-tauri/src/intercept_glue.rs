@@ -61,9 +61,19 @@ pub(crate) fn set_intercept_enabled(app: &AppHandle, enabled: bool) -> Result<()
         .map_err(|_| "state poisoned".to_string())?;
     if enabled && slot.is_none() {
         let handle_app = app.clone();
-        let handle = paste_intercept::start(move |job| {
-            on_intercept_paste(&handle_app, job);
-        })?;
+        // Diagnostic decision log beside settings.json/history.json
+        // (%APPDATA%\net.mangdev.mangcopy\intercept.log on Windows).
+        let log_path = app
+            .path()
+            .app_data_dir()
+            .ok()
+            .map(|dir| dir.join("intercept.log"));
+        let handle = paste_intercept::start(
+            move |job| {
+                on_intercept_paste(&handle_app, job);
+            },
+            log_path,
+        )?;
         *slot = Some(handle);
     } else if !enabled {
         if let Some(handle) = slot.take() {

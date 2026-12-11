@@ -2153,7 +2153,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mangcopy-app"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "clipboard-win",
  "mangcopy-engine",
@@ -2172,14 +2172,14 @@ dependencies = [
 
 [[package]]
 name = "mangcopy-cli"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "mangcopy-engine",
 ]
 
 [[package]]
 name = "mangcopy-engine"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "crc32fast",
  "sha2 0.10.9",
@@ -2189,7 +2189,7 @@ dependencies = [
 
 [[package]]
 name = "mangcopy-shell"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "windows",
  "windows-core",

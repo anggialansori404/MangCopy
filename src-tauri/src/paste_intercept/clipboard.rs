@@ -27,13 +27,28 @@ fn shell_idlist_format() -> u32 {
     })
 }
 
-pub(super) fn clipboard_advertises_files() -> bool {
+/// Which clipboard formats advertise files, for the hook decision
+/// and the diagnostic log. Explorer copy advertises `CF_HDROP`;
+/// a cut may only advertise `Shell IDList Array` until the file
+/// list is rendered on demand.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ClipboardSignal {
+    pub hdrop: bool,
+    pub idlist: bool,
+}
+
+impl ClipboardSignal {
+    pub(super) fn has_files(&self) -> bool {
+        self.hdrop || self.idlist
+    }
+}
+
+pub(super) fn clipboard_signal() -> ClipboardSignal {
     unsafe {
-        if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
-            return true;
-        }
-        let idlist = shell_idlist_format();
-        idlist != 0 && IsClipboardFormatAvailable(idlist).is_ok()
+        let hdrop = IsClipboardFormatAvailable(CF_HDROP).is_ok();
+        let idlist_format = shell_idlist_format();
+        let idlist = idlist_format != 0 && IsClipboardFormatAvailable(idlist_format).is_ok();
+        ClipboardSignal { hdrop, idlist }
     }
 }
 
@@ -49,12 +64,54 @@ pub(super) fn open_clipboard_with_retries() -> bool {
     false
 }
 
-/// Read the clipboard file list and drop effect in one open
-/// session, directly via Win32. `GetClipboardData(CF_HDROP)`
-/// triggers delayed rendering, which is how Explorer serves the
-/// file list for a cut; reading both formats under one
-/// `OpenClipboard` also keeps them consistent with each other.
-pub(super) fn read_clipboard_files_and_effect() -> (Vec<String>, DropEffect) {
+/// Result of reading the clipboard file list, with per-method
+/// counts for the diagnostic log.
+pub(super) struct ClipboardRead {
+    pub paths: Vec<String>,
+    pub effect: DropEffect,
+    /// Files found via clipboard-win (the v0.6.0-proven read path).
+    pub via_clipboard_win: usize,
+    /// Files found via direct Win32, when clipboard-win found none.
+    pub via_direct: usize,
+}
+
+/// Read the clipboard file list and drop effect.
+///
+/// v0.6.1 replaced the clipboard-win read with a direct Win32 read
+/// and interception broke entirely on the user's machine (copy and
+/// cut both fell back to default paste) — the direct read is the
+/// prime suspect for returning an empty list there. So: proven
+/// clipboard-win read first, direct Win32 (which triggers delayed
+/// rendering for cut clipboards) as fallback. Either method finding
+/// files is enough; both counts go to the diagnostic log.
+pub(super) fn read_clipboard_files_and_effect() -> ClipboardRead {
+    let via_clipboard_win_paths: Vec<String> =
+        clipboard_win::get_clipboard::<Vec<String>, _>(clipboard_win::formats::FileList)
+            .unwrap_or_default();
+    if !via_clipboard_win_paths.is_empty() {
+        let count = via_clipboard_win_paths.len();
+        return ClipboardRead {
+            paths: via_clipboard_win_paths,
+            effect: read_drop_effect(),
+            via_clipboard_win: count,
+            via_direct: 0,
+        };
+    }
+    let (paths, effect) = read_clipboard_direct();
+    ClipboardRead {
+        via_direct: paths.len(),
+        paths,
+        effect,
+        via_clipboard_win: 0,
+    }
+}
+
+/// Direct Win32 read in one open session.
+/// `GetClipboardData(CF_HDROP)` triggers delayed rendering, which
+/// is how Explorer serves the file list for a cut; reading the
+/// drop effect under the same `OpenClipboard` keeps them
+/// consistent with each other.
+fn read_clipboard_direct() -> (Vec<String>, DropEffect) {
     unsafe {
         if !open_clipboard_with_retries() {
             return (Vec::new(), DropEffect::Copy);
@@ -79,6 +136,18 @@ pub(super) fn read_clipboard_files_and_effect() -> (Vec<String>, DropEffect) {
         let _ = CloseClipboard();
         result
     }
+}
+
+/// Read the drop effect in its own open session (the v0.6.0 path).
+fn read_drop_effect() -> DropEffect {
+    if !open_clipboard_with_retries() {
+        return DropEffect::Copy;
+    }
+    let effect = read_drop_effect_locked();
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    effect
 }
 
 /// Read the `Preferred DropEffect` format: DROPEFFECT_MOVE means
@@ -108,7 +177,7 @@ pub(super) fn read_drop_effect_locked() -> DropEffect {
 }
 
 pub fn clear_clipboard_if_matches(sources: &[String]) {
-    let (current, _) = read_clipboard_files_and_effect();
+    let current = read_clipboard_files_and_effect().paths;
     let mut current_sorted: Vec<&String> = current.iter().collect();
     let mut sources_sorted: Vec<&String> = sources.iter().collect();
     current_sorted.sort();
