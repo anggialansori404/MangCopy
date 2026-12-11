@@ -7,13 +7,16 @@ Explorer pain points: a job never aborts because of one locked file, copies
 can pause and resume mid-file, and every copied file can be verified by
 checksum so you *know* the copy is intact.
 
-> **Status: Phase 2 complete (v0.2.0).** The Tauri app and copy dialog are
-> built on the tested engine (22/22 integration tests, clippy clean, 5 GiB
-> copy with SHA-256 verification proven). Windows builds run on GitHub
-> Actions — every push to `main` produces a versioned NSIS installer
-> (`MangCopy_<version>_x64-setup.exe`, with Terms & Conditions) and a
-> portable `MangCopy-<version>-x64.exe` as workflow artifacts. Phase 3
-> (queue, history, settings) is next. Full spec: [PLAN.md](PLAN.md).
+> **Status: Phase 4 complete (v0.3.0).** Explorer shell integration is in:
+> right-click **Copy/Move with MangCopy...** and **Paste with MangCopy**
+> (per-user registration toggle in the app, no admin needed; on Windows 11
+> the entries live under "Show more options"). The engine is tested
+> (22/22 integration tests, clippy clean, 5 GiB copy with SHA-256
+> verification proven). Windows builds run on GitHub Actions — every push
+> to `main` produces a versioned NSIS installer
+> (`MangCopy_<version>_x64-setup.exe`, with Terms & Conditions), a portable
+> `MangCopy-<version>-x64.exe`, and the shell DLL as workflow artifacts.
+> Phase 3 (queue, history, settings) is next. Full spec: [PLAN.md](PLAN.md).
 
 ## Planned features
 
@@ -55,8 +58,9 @@ one real end-to-end copy demonstrating it:
    CRC32 + SHA-256 verify, long paths)
 2. ✅ Tauri app + copy dialog UI (progress, speed/ETA, conflict dialog,
    versioned NSIS installer with Terms & Conditions, CI Windows builds)
-3. Job queue, history, settings
-4. Shell integration (context menu, default handler; drag & drop landed in Phase 2)
+3. Job queue, history, settings (next — phases reordered by owner request)
+4. ✅ Shell integration (Explorer context menu Copy/Move/Paste with MangCopy,
+   single-instance launch args; full Ctrl+V handler replacement deferred)
 5. Polish, themes, release builds
 
 Full specification and acceptance criteria: [PLAN.md](PLAN.md).
