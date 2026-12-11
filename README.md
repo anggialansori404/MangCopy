@@ -7,8 +7,10 @@ Explorer pain points: a job never aborts because of one locked file, copies
 can pause and resume mid-file, and every copied file can be verified by
 checksum so you *know* the copy is intact.
 
-> **Status: planning.** The architecture and build plan are locked in
-> [PLAN.md](PLAN.md); Phase 1 (the copy engine) is next. No release yet.
+> **Status: Phase 1 complete.** The copy engine crate and CLI harness are
+> built and tested (15/15 integration tests, clippy clean, 5 GiB copy with
+> SHA-256 verification proven). Phase 2 — the Tauri app and copy dialog —
+> is next. No release yet. Full spec: [PLAN.md](PLAN.md).
 
 ## Planned features
 
@@ -46,7 +48,7 @@ checksum so you *know* the copy is intact.
 Work proceeds in verified phases — each phase ends with tests passing plus
 one real end-to-end copy demonstrating it:
 
-1. Engine crate + CLI harness (copy/move/pause/resume, error-skip,
+1. ✅ Engine crate + CLI harness (copy/move/pause/resume, error-skip,
    CRC32 + SHA-256 verify, long paths)
 2. Tauri app + copy dialog UI
 3. Job queue, history, settings
