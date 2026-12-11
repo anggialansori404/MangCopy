@@ -1,0 +1,59 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Engine tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Engine + CLI only: no webkit system deps needed for these crates.
+      - name: cargo test (engine + cli)
+        run: cargo test -p mangcopy-engine -p mangcopy-cli
+      - name: cargo clippy (engine + cli)
+        run: cargo clippy -p mangcopy-engine -p mangcopy-cli --all-targets -- -D warnings
+
+  build-windows:
+    name: Windows app (Tauri + NSIS)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Build Tauri app (NSIS installer)
+        run: npm run tauri -- build
+      # Version comes from tauri.conf.json (single source of truth).
+      # The NSIS installer is already named MangCopy_<version>_x64-setup.exe
+      # by Tauri; the raw exe gets the same treatment here.
+      - name: Rename raw exe with version
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          Copy-Item target/release/MangCopy.exe "target/release/MangCopy-$version-x64.exe"
+          Get-ChildItem target/release/bundle/nsis/*.exe | ForEach-Object { $_.Name }
+      - name: Upload NSIS installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: MangCopy-nsis-installer
+          path: target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+      - name: Upload raw executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: MangCopy-exe
+          path: target/release/MangCopy-*-x64.exe
+          if-no-files-found: error

@@ -6,7 +6,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use mangcopy_engine::{
     hash_bytes_crc32, hash_bytes_sha256, hash_file, run_job_blocking, start_job, to_long_path,
-    verify_pair, ConflictPolicy, Event, FileStatus, JobReport, JobSpec, Operation, VerifyMode,
+    verify_pair, ConflictDecision, ConflictPolicy, Event, FileStatus, JobReport, JobSpec,
+    Operation, VerifyMode,
 };
 use tempfile::TempDir;
 
@@ -431,4 +432,186 @@ fn long_path_helper_is_identity_off_windows() {
         to_long_path(Path::new(r"C:\some\file.txt")),
         PathBuf::from(r"\\?\C:\some\file.txt")
     );
+}
+
+enum ConflictAnswer {
+    Decide(ConflictDecision, bool),
+    Cancel,
+}
+
+/// Run an Ask-policy job, feeding `answers` to Conflict events in order.
+/// Panics if the engine asks more often than answers were provided.
+/// Returns (report, number of Conflict events seen).
+fn run_ask_job(job: JobSpec, answers: Vec<ConflictAnswer>) -> (JobReport, usize) {
+    let running = start_job(job);
+    let mut answers = answers.into_iter();
+    let mut conflicts = 0usize;
+    let report = loop {
+        match running.events.recv_timeout(Duration::from_secs(30)) {
+            Ok(Event::Conflict { .. }) => {
+                conflicts += 1;
+                match answers.next() {
+                    Some(ConflictAnswer::Decide(decision, apply_to_all)) => {
+                        running.control.resolve_conflict(decision, apply_to_all);
+                    }
+                    Some(ConflictAnswer::Cancel) => running.control.cancel(),
+                    None => panic!("unexpected conflict #{conflicts}: no answer queued"),
+                }
+            }
+            Ok(Event::JobFinished { report }) => break report,
+            Ok(_) => {}
+            Err(e) => panic!("event channel failed before JobFinished: {e}"),
+        }
+    };
+    let _joined = running.join().unwrap();
+    (report, conflicts)
+}
+
+/// One source file whose destination already exists with other content.
+fn conflict_setup(tmp: &TempDir) -> (PathBuf, PathBuf) {
+    let src = tmp.path().join("in/report.txt");
+    write_file(&src, b"new content, longer");
+    let dest = tmp.path().join("out");
+    write_file(&dest.join("report.txt"), b"old");
+    (src, dest)
+}
+
+fn ask_spec(sources: Vec<PathBuf>, dest: &Path) -> JobSpec {
+    let mut job = spec(sources, dest);
+    job.conflict_policy = ConflictPolicy::Ask;
+    job
+}
+
+#[test]
+fn ask_conflict_overwrite() {
+    let tmp = tempdir();
+    let (src, dest) = conflict_setup(&tmp);
+    let (report, conflicts) = run_ask_job(
+        ask_spec(vec![src], &dest),
+        vec![ConflictAnswer::Decide(ConflictDecision::Overwrite, false)],
+    );
+    assert_eq!(conflicts, 1);
+    assert_eq!(report.count(FileStatus::Copied), 1);
+    assert_eq!(
+        fs::read(dest.join("report.txt")).unwrap(),
+        b"new content, longer"
+    );
+}
+
+#[test]
+fn ask_conflict_skip() {
+    let tmp = tempdir();
+    let (src, dest) = conflict_setup(&tmp);
+    let (report, conflicts) = run_ask_job(
+        ask_spec(vec![src], &dest),
+        vec![ConflictAnswer::Decide(ConflictDecision::Skip, false)],
+    );
+    assert_eq!(conflicts, 1);
+    assert_eq!(report.count(FileStatus::Skipped), 1);
+    assert_eq!(fs::read(dest.join("report.txt")).unwrap(), b"old");
+}
+
+#[test]
+fn ask_conflict_rename() {
+    let tmp = tempdir();
+    let (src, dest) = conflict_setup(&tmp);
+    let (report, conflicts) = run_ask_job(
+        ask_spec(vec![src], &dest),
+        vec![ConflictAnswer::Decide(ConflictDecision::Rename, false)],
+    );
+    assert_eq!(conflicts, 1);
+    assert_eq!(report.count(FileStatus::Copied), 1);
+    assert_eq!(fs::read(dest.join("report.txt")).unwrap(), b"old");
+    assert_eq!(
+        fs::read(dest.join("report (1).txt")).unwrap(),
+        b"new content, longer"
+    );
+}
+
+#[test]
+fn ask_conflict_apply_to_all_asks_once() {
+    let tmp = tempdir();
+    let src_a = tmp.path().join("in/a.txt");
+    let src_b = tmp.path().join("in/b.txt");
+    write_file(&src_a, b"new a");
+    write_file(&src_b, b"new b");
+    let dest = tmp.path().join("out");
+    write_file(&dest.join("a.txt"), b"old a");
+    write_file(&dest.join("b.txt"), b"old b");
+
+    // Only one answer queued: a second Conflict event would panic.
+    let (report, conflicts) = run_ask_job(
+        ask_spec(vec![src_a, src_b], &dest),
+        vec![ConflictAnswer::Decide(ConflictDecision::Overwrite, true)],
+    );
+    assert_eq!(conflicts, 1, "apply-to-all must suppress the second ask");
+    assert_eq!(report.count(FileStatus::Copied), 2);
+    assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"new a");
+    assert_eq!(fs::read(dest.join("b.txt")).unwrap(), b"new b");
+}
+
+#[test]
+fn cancel_while_waiting_on_conflict() {
+    let tmp = tempdir();
+    let (src, dest) = conflict_setup(&tmp);
+    let (report, conflicts) = run_ask_job(
+        ask_spec(vec![src.clone()], &dest),
+        vec![ConflictAnswer::Cancel],
+    );
+    assert_eq!(conflicts, 1);
+    assert!(report.cancelled);
+    assert_eq!(report.count(FileStatus::Cancelled), 1);
+    assert_eq!(
+        fs::read(dest.join("report.txt")).unwrap(),
+        b"old",
+        "destination untouched when cancelled at the conflict"
+    );
+    assert!(src.exists());
+}
+
+#[test]
+fn resolve_conflict_while_paused_does_not_deadlock() {
+    let tmp = tempdir();
+    let (src, dest) = conflict_setup(&tmp);
+    let running = start_job(ask_spec(vec![src], &dest));
+    running.control.pause();
+
+    let report = loop {
+        match running.events.recv_timeout(Duration::from_secs(30)) {
+            Ok(Event::Conflict { .. }) => {
+                // Answer while paused, then release the pause: the copy
+                // loop must proceed, not hang on either wait.
+                running
+                    .control
+                    .resolve_conflict(ConflictDecision::Overwrite, false);
+                running.control.resume();
+            }
+            Ok(Event::JobFinished { report }) => break report,
+            Ok(_) => {}
+            Err(e) => panic!("event channel failed before JobFinished: {e}"),
+        }
+    };
+    let _ = running.join().unwrap();
+    assert_eq!(report.count(FileStatus::Copied), 1);
+    assert_eq!(
+        fs::read(dest.join("report.txt")).unwrap(),
+        b"new content, longer"
+    );
+}
+
+#[test]
+fn plan_files_expands_without_copying() {
+    let tmp = tempdir();
+    let src_dir = tmp.path().join("tree");
+    write_file(&src_dir.join("a.txt"), b"alpha");
+    write_file(&src_dir.join("sub/b.txt"), b"beta beta");
+    let dest = tmp.path().join("out");
+
+    let planned = mangcopy_engine::plan_files(&[src_dir], &dest);
+    assert_eq!(planned.len(), 2);
+    assert_eq!(planned[0].destination, dest.join("tree/a.txt"));
+    assert_eq!(planned[0].size, 5);
+    assert_eq!(planned[1].destination, dest.join("tree/sub/b.txt"));
+    assert_eq!(planned[1].size, 9);
+    assert!(!dest.exists(), "planning must not create anything");
 }

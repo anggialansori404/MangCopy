@@ -1,0 +1,72 @@
+MangCopy — Terms & Conditions
+==============================
+
+MangCopy is a free file copy/move utility. By installing or using it,
+you agree to the following terms.
+
+1. Provided as-is
+   MangCopy is provided "as is", without warranty of any kind, express
+   or implied, including but not limited to warranties of
+   merchantability, fitness for a particular purpose, and
+   non-infringement.
+
+2. Your files, your responsibility
+   You are responsible for your own data. Before copying or moving
+   important files, keep a separate backup. After a copy or move,
+   verify that the destination files are complete and correct —
+   MangCopy offers checksum verification (CRC32 / SHA-256) for this,
+   but the decision to delete originals is always yours.
+
+3. Move operations
+   A move deletes the source file after copying. If you move files,
+   make sure the destination is correct before confirming. Deleted
+   source files cannot be recovered by MangCopy.
+
+4. Limitation of liability
+   To the maximum extent permitted by law, the developer is not liable
+   for any data loss, corruption, or other damages arising from the use
+   or inability to use MangCopy, even if advised of the possibility of
+   such damages.
+
+5. License
+   The MangCopy source code is open source under the MIT License; see
+   the LICENSE file in the project repository:
+   https://github.com/anggialansori404/MangCopy
+
+----------------------------------------------------------------------
+
+MangCopy — Syarat & Ketentuan
+==============================
+
+MangCopy adalah utilitas salin/pindah file gratis. Dengan menginstal
+atau menggunakannya, Anda menyetujui syarat dan ketentuan berikut.
+
+1. Disediakan apa adanya
+   MangCopy disediakan "apa adanya" (as is), tanpa jaminan apa pun,
+   baik tersurat maupun tersirat, termasuk jaminan kelayakan jual,
+   kesesuaian untuk tujuan tertentu, dan bebas dari pelanggaran hak.
+
+2. File Anda, tanggung jawab Anda
+   Anda bertanggung jawab atas data Anda sendiri. Sebelum menyalin
+   atau memindahkan file penting, simpan cadangan terpisah. Setelah
+   proses salin/pindah selesai, periksa bahwa file di tujuan lengkap
+   dan benar — MangCopy menyediakan verifikasi checksum (CRC32 /
+   SHA-256) untuk itu, tetapi keputusan menghapus file asli selalu
+   ada di tangan Anda.
+
+3. Operasi pindah (move)
+   Operasi pindah menghapus file sumber setelah penyalinan selesai.
+   Pastikan folder tujuan sudah benar sebelum mengonfirmasi. File
+   sumber yang sudah terhapus tidak dapat dipulihkan oleh MangCopy.
+
+4. Batasan tanggung jawab
+   Sejauh diizinkan oleh hukum yang berlaku, pengembang tidak
+   bertanggung jawab atas kehilangan data, kerusakan data, atau
+   kerugian lain yang timbul dari penggunaan atau ketidakmampuan
+   menggunakan MangCopy, meskipun telah diberitahu tentang
+   kemungkinan kerugian tersebut.
+
+5. Lisensi
+   Kode sumber MangCopy bersifat open source di bawah Lisensi MIT;
+   lihat file LICENSE di repositori proyek:
+   https://github.com/anggialansori404/MangCopy

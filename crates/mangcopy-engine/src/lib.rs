@@ -19,7 +19,7 @@ mod paths;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 pub use error::EngineError;
 pub use hash::{hash_bytes_crc32, hash_bytes_sha256, hash_file, verify_pair, VerifyOutcome};
@@ -35,13 +35,36 @@ pub enum Operation {
 /// What to do when the destination file already exists.
 ///
 /// "Keep both" and "rename" are the same policy ([`ConflictPolicy::Rename`]
-/// appends ` (1)`, ` (2)`, ...). "Apply to all" is a UI concern: the UI
-/// remembers the user's answer and sets the policy for the next job.
+/// appends ` (1)`, ` (2)`, ...).
+///
+/// With [`ConflictPolicy::Ask`] the engine emits [`Event::Conflict`] and
+/// blocks the worker until the caller answers through
+/// [`JobControl::resolve_conflict`]. The answer may carry "apply to all",
+/// which switches the job's effective policy for subsequent conflicts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConflictPolicy {
     Overwrite,
     Skip,
     Rename,
+    Ask,
+}
+
+/// The caller's answer to an [`Event::Conflict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictDecision {
+    Overwrite,
+    Skip,
+    Rename,
+}
+
+impl From<ConflictDecision> for ConflictPolicy {
+    fn from(decision: ConflictDecision) -> Self {
+        match decision {
+            ConflictDecision::Overwrite => ConflictPolicy::Overwrite,
+            ConflictDecision::Skip => ConflictPolicy::Skip,
+            ConflictDecision::Rename => ConflictPolicy::Rename,
+        }
+    }
 }
 
 /// Post-copy checksum verification.
@@ -161,6 +184,17 @@ pub enum Event {
         file_bytes_done: u64,
         file_bytes_total: u64,
     },
+    /// The destination already exists and the conflict policy is
+    /// [`ConflictPolicy::Ask`]. The worker is blocked until the caller
+    /// answers via [`JobControl::resolve_conflict`] (or cancels).
+    Conflict {
+        source: PathBuf,
+        destination: PathBuf,
+        source_size: u64,
+        destination_size: u64,
+        source_modified: Option<SystemTime>,
+        destination_modified: Option<SystemTime>,
+    },
     FileDone {
         source: PathBuf,
         destination: PathBuf,
@@ -196,6 +230,9 @@ pub enum Event {
 struct ControlState {
     paused: bool,
     cancelled: bool,
+    /// Answer to the currently pending [`Event::Conflict`], if any:
+    /// (decision, apply_to_all).
+    conflict_answer: Option<(ConflictDecision, bool)>,
 }
 
 struct ControlInner {
@@ -243,6 +280,17 @@ impl JobControl {
         self.inner.condvar.notify_all();
     }
 
+    /// Answer a pending [`Event::Conflict`]. With `apply_to_all` the
+    /// decision becomes the job's effective conflict policy, so later
+    /// conflicts are resolved without asking again. Safe to call when no
+    /// conflict is pending (the answer is discarded at the next conflict).
+    pub fn resolve_conflict(&self, decision: ConflictDecision, apply_to_all: bool) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.conflict_answer = Some((decision, apply_to_all));
+        }
+        self.inner.condvar.notify_all();
+    }
+
     pub fn is_paused(&self) -> bool {
         self.inner.state.lock().map(|s| s.paused).unwrap_or(false)
     }
@@ -264,6 +312,34 @@ impl JobControl {
             };
         }
         state.cancelled
+    }
+
+    /// Clear any stale conflict answer. The worker calls this right
+    /// before emitting [`Event::Conflict`] so an answer can never leak
+    /// from one conflict into the next.
+    pub(crate) fn prepare_conflict(&self) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.conflict_answer = None;
+        }
+    }
+
+    /// Block until the caller answers the pending conflict. Returns the
+    /// (decision, apply_to_all) pair, or `None` when the job was
+    /// cancelled while waiting. Independent of the paused flag: resolving
+    /// a conflict while paused works, and the copy loop then honours the
+    /// pause as usual — the two waits share a condvar but re-check their
+    /// own conditions, so neither can deadlock the other.
+    pub(crate) fn wait_conflict(&self) -> Option<(ConflictDecision, bool)> {
+        let mut state = self.inner.state.lock().ok()?;
+        loop {
+            if state.cancelled {
+                return None;
+            }
+            if let Some(answer) = state.conflict_answer.take() {
+                return Some(answer);
+            }
+            state = self.inner.condvar.wait(state).ok()?;
+        }
     }
 }
 
@@ -310,4 +386,21 @@ pub fn start_job(spec: JobSpec) -> RunningJob {
 /// use [`start_job`] when progress or pause/cancel is needed).
 pub fn run_job_blocking(spec: JobSpec) -> Result<JobReport, EngineError> {
     start_job(spec).join()
+}
+
+/// One file a job would process, as computed by [`plan_files`].
+#[derive(Debug, Clone)]
+pub struct PlannedFile {
+    pub source: PathBuf,
+    /// Destination before conflict resolution (a Rename decision may
+    /// change the final name).
+    pub destination: PathBuf,
+    pub size: u64,
+}
+
+/// Expand sources into the flat file list a job would process, without
+/// running anything. Lets a UI show pending files up front; the list
+/// matches what [`start_job`] will work through for the same inputs.
+pub fn plan_files(sources: &[PathBuf], destination_dir: &std::path::Path) -> Vec<PlannedFile> {
+    engine::planned_files(sources, destination_dir)
 }

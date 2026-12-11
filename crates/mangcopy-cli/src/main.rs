@@ -1,8 +1,8 @@
 //! MangCopy CLI harness: exercises the engine from the terminal.
 //!
 //! Usage:
-//!   mangcopy copy   [--verify crc32|sha256] [--on-conflict overwrite|skip|rename] <src...> <dest-dir>
-//!   mangcopy move   [--verify crc32|sha256] [--on-conflict overwrite|skip|rename] <src...> <dest-dir>
+//!   mangcopy copy   [--verify crc32|sha256] [--on-conflict overwrite|skip|rename|ask] <src...> <dest-dir>
+//!   mangcopy move   [--verify crc32|sha256] [--on-conflict overwrite|skip|rename|ask] <src...> <dest-dir>
 //!   mangcopy verify [--verify crc32|sha256] <src> <dest>
 //!
 //! Exit codes: 0 = full success, 2 = completed with skipped/failed files
@@ -13,15 +13,16 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use mangcopy_engine::{
-    start_job, verify_pair, ConflictPolicy, Event, FileStatus, JobSpec, Operation, VerifyMode,
+    start_job, verify_pair, ConflictDecision, ConflictPolicy, Event, FileStatus, JobControl,
+    JobSpec, Operation, VerifyMode,
 };
 
 fn usage() -> ExitCode {
     eprintln!(
         "MangCopy — fast, reliable file copying\n\n\
          Usage:\n  \
-         mangcopy copy   [--verify crc32|sha256] [--on-conflict overwrite|skip|rename] <src...> <dest-dir>\n  \
-         mangcopy move   [--verify crc32|sha256] [--on-conflict overwrite|skip|rename] <src...> <dest-dir>\n  \
+         mangcopy copy   [--verify crc32|sha256] [--on-conflict overwrite|skip|rename|ask] <src...> <dest-dir>\n  \
+         mangcopy move   [--verify crc32|sha256] [--on-conflict overwrite|skip|rename|ask] <src...> <dest-dir>\n  \
          mangcopy verify [--verify crc32|sha256] <src> <dest>\n\n\
          Exit codes: 0 success, 2 completed with warnings / mismatch, 1 hard failure"
     );
@@ -42,6 +43,7 @@ fn parse_conflict(value: &str) -> Option<ConflictPolicy> {
         "overwrite" => Some(ConflictPolicy::Overwrite),
         "skip" => Some(ConflictPolicy::Skip),
         "rename" | "keep-both" => Some(ConflictPolicy::Rename),
+        "ask" => Some(ConflictPolicy::Ask),
         _ => None,
     }
 }
@@ -213,6 +215,21 @@ fn run_job(spec: JobSpec) -> ExitCode {
                     );
                 }
             }
+            Event::Conflict {
+                source,
+                destination,
+                source_size,
+                destination_size,
+                ..
+            } => {
+                prompt_conflict(
+                    &job.control,
+                    &source,
+                    &destination,
+                    source_size,
+                    destination_size,
+                );
+            }
             Event::FileDone { .. } => {}
             Event::FileSkipped { source, reason } => {
                 println!("  SKIPPED {} — {reason}", source.display());
@@ -259,4 +276,43 @@ fn run_job(spec: JobSpec) -> ExitCode {
     } else {
         ExitCode::from(0)
     }
+}
+
+/// Interactive conflict prompt for `--on-conflict ask`. Uppercase answer
+/// applies to all remaining conflicts; EOF/invalid input skips the file.
+fn prompt_conflict(
+    control: &JobControl,
+    source: &Path,
+    destination: &Path,
+    source_size: u64,
+    destination_size: u64,
+) {
+    use std::io::Write;
+    println!("  CONFLICT: {} already exists", destination.display());
+    println!(
+        "    source      {} ({})",
+        source.display(),
+        human_bytes(source_size)
+    );
+    println!(
+        "    destination {} ({})",
+        destination.display(),
+        human_bytes(destination_size)
+    );
+    print!("    [o]verwrite / [s]kip / [r]ename (uppercase = apply to all): ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let answer = match std::io::stdin().read_line(&mut line) {
+        Ok(0) | Err(_) => None, // EOF: safest default
+        Ok(_) => line.trim().chars().next(),
+    };
+    let (decision, apply_to_all) = match answer {
+        Some('o') => (ConflictDecision::Overwrite, false),
+        Some('O') => (ConflictDecision::Overwrite, true),
+        Some('r') => (ConflictDecision::Rename, false),
+        Some('R') => (ConflictDecision::Rename, true),
+        Some('S') => (ConflictDecision::Skip, true),
+        _ => (ConflictDecision::Skip, false),
+    };
+    control.resolve_conflict(decision, apply_to_all);
 }

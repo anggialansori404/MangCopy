@@ -1,0 +1,54 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MangCopy",
+  "version": "0.2.0",
+  "identifier": "net.mangdev.mangcopy",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "MangCopy",
+        "width": 580,
+        "height": 660,
+        "minWidth": 480,
+        "minHeight": 520,
+        "resizable": true,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "publisher": "Anggi Al Ansori",
+    "copyright": "Copyright (c) 2026 Anggi Al Ansori",
+    "shortDescription": "Fast, reliable file copying with pause/resume, error recovery, and checksum verification.",
+    "longDescription": "MangCopy is a TeraCopy-style file copy/move utility for Windows: jobs never abort on a single bad file, copies can pause and resume, and every copied file can be verified by CRC32 or SHA-256 checksum.",
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "../installer/header.bmp",
+        "sidebarImage": "../installer/sidebar.bmp",
+        "installMode": "currentUser"
+      }
+    },
+    "licenseFile": "../installer/TERMS.txt",
+    "license": "MIT"
+  }
+}

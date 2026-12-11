@@ -81,6 +81,7 @@ pub(crate) fn run_job(spec: JobSpec, control: JobControl, tx: Sender<Event>) -> 
 
     let plan = plan(&spec);
     let mut runner = Runner {
+        effective_policy: spec.conflict_policy,
         spec,
         control,
         tx,
@@ -90,6 +91,29 @@ pub(crate) fn run_job(spec: JobSpec, control: JobControl, tx: Sender<Event>) -> 
         cancelled: false,
     };
     runner.run(plan, started)
+}
+
+pub(crate) fn planned_files(
+    sources: &[PathBuf],
+    destination_dir: &Path,
+) -> Vec<crate::PlannedFile> {
+    let spec = JobSpec::new(sources.to_vec(), destination_dir.to_path_buf());
+    plan(&spec)
+        .items
+        .into_iter()
+        .filter_map(|item| match item {
+            WorkItem::File {
+                source,
+                destination,
+                size,
+            } => Some(crate::PlannedFile {
+                source,
+                destination,
+                size,
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 fn plan(spec: &JobSpec) -> Plan {
@@ -274,6 +298,9 @@ fn walk_dir(
 
 struct Runner {
     spec: JobSpec,
+    /// Starts as `spec.conflict_policy`; an "apply to all" conflict
+    /// answer replaces it for the rest of the job.
+    effective_policy: ConflictPolicy,
     control: JobControl,
     tx: Sender<Event>,
     total_bytes: u64,
@@ -500,7 +527,21 @@ impl Runner {
 
         let mut dest = destination;
         if fs::symlink_metadata(fs_path(&dest)).is_ok() {
-            match self.spec.conflict_policy {
+            let policy = match self.effective_policy {
+                ConflictPolicy::Ask => match self.ask_conflict(&source, &dest, size) {
+                    Some(policy) => policy,
+                    None => {
+                        return self.cancelled_outcome(
+                            source,
+                            dest,
+                            0,
+                            "cancelled while waiting for conflict decision",
+                        );
+                    }
+                },
+                other => other,
+            };
+            match policy {
                 ConflictPolicy::Skip => {
                     return self.skipped_outcome(source, dest, size, "destination exists");
                 }
@@ -521,6 +562,17 @@ impl Runner {
                         );
                     }
                     clear_readonly(&dest);
+                }
+                // ask_conflict only returns concrete policies; this arm
+                // is defensive so the engine never panics.
+                ConflictPolicy::Ask => {
+                    return self.failed_outcome(
+                        source,
+                        Some(dest),
+                        0,
+                        None,
+                        "internal error: unresolved conflict policy".to_string(),
+                    );
                 }
             }
         }
@@ -561,6 +613,37 @@ impl Runner {
         }
 
         self.copy_file(source, dest, size)
+    }
+
+    /// Emit [`Event::Conflict`] and block for the caller's decision.
+    /// Returns the concrete policy to apply, or `None` if the job was
+    /// cancelled while waiting. An "apply to all" answer updates
+    /// `effective_policy` so later conflicts do not ask again.
+    fn ask_conflict(
+        &mut self,
+        source: &Path,
+        dest: &Path,
+        source_size: u64,
+    ) -> Option<ConflictPolicy> {
+        let dest_md = fs::metadata(fs_path(dest)).ok();
+        let source_modified = fs::metadata(fs_path(source))
+            .and_then(|md| md.modified())
+            .ok();
+        self.control.prepare_conflict();
+        let _ = self.tx.send(Event::Conflict {
+            source: source.to_path_buf(),
+            destination: dest.to_path_buf(),
+            source_size,
+            destination_size: dest_md.as_ref().map(|md| md.len()).unwrap_or(0),
+            source_modified,
+            destination_modified: dest_md.and_then(|md| md.modified().ok()),
+        });
+        let (decision, apply_to_all) = self.control.wait_conflict()?;
+        let policy = ConflictPolicy::from(decision);
+        if apply_to_all {
+            self.effective_policy = policy;
+        }
+        Some(policy)
     }
 
     fn finish_rename(
