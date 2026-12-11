@@ -81,46 +81,6 @@ button {
   height: 100%;
 }
 
-/* ---------- menu bar ---------- */
-
-.menu-bar {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  height: 28px;
-  padding: 0 8px 0 4px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  position: relative;
-  z-index: 40;
-}
-
-.menu-bar-menus {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.menu {
-  position: relative;
-}
-
-.menu-title {
-  border: none;
-  background: none;
-  padding: 3px 9px;
-  border-radius: 4px;
-  cursor: pointer;
-  line-height: 1.4;
-}
-
-.menu-title:hover,
-.menu-title.open {
-  background: var(--row-hover);
-}
-
 .menu-dropdown {
   position: absolute;
   top: calc(100% + 3px);
@@ -181,40 +141,6 @@ button {
   margin: 4px 6px;
 }
 
-.view-switcher {
-  display: inline-flex;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg);
-  padding: 2px;
-  gap: 2px;
-  flex: none;
-}
-
-.view-switcher button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  border: none;
-  background: none;
-  padding: 2px 14px;
-  border-radius: 5px;
-  color: var(--muted);
-  cursor: pointer;
-  font-weight: 500;
-  line-height: 1.45;
-}
-
-.view-switcher button:hover {
-  color: var(--text);
-}
-
-.view-switcher button.active {
-  background: var(--accent);
-  color: var(--accent-text);
-  font-weight: 600;
-}
-
 .wordmark-mark {
   display: inline-flex;
   align-items: center;
@@ -238,15 +164,52 @@ button {
   margin: 0;
 }
 
+/* ---------- app toolbar (approved mockup shell) ---------- */
+
+.app-toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 10px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  position: relative;
+  z-index: 40;
+}
+
+.toolbar-dropdown {
+  top: calc(100% + 3px);
+  z-index: 45;
+}
+
+.toolbar-version {
+  color: var(--muted);
+  font-size: 12px;
+  margin-right: 4px;
+}
+
+.shell-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.shell-body > .jobs-sidebar {
+  border-right: 1px solid var(--border);
+}
+
 /* ---------- layout ---------- */
 
 .app-main {
   flex: 1;
   overflow-y: auto;
-  padding: 12px 18px;
+  padding: 10px 16px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
 }
 
 .section-label {
@@ -383,7 +346,6 @@ button {
 /* ---------- source list ---------- */
 
 .source-box {
-  min-height: 84px;
   max-height: 200px;
   overflow-y: auto;
 }
@@ -395,17 +357,17 @@ button {
 
 .source-empty {
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  padding: 16px 12px;
+  gap: 8px;
+  min-height: 52px;
+  padding: 8px 12px;
   color: var(--muted);
   text-align: center;
 }
 
 .source-empty .bi {
-  font-size: 20px;
+  font-size: 16px;
 }
 
 .list-row {
@@ -533,7 +495,7 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 8px 18px;
+  padding: 8px 16px;
   background: var(--surface);
   border-top: 1px solid var(--border);
 }
@@ -995,16 +957,24 @@ button {
 /* ---------- Phase 3 navigation and views ---------- */
 
 .nav-badge {
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 9px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
   background: var(--accent);
   color: var(--accent-text);
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 600;
-  line-height: 18px;
+  line-height: 16px;
   text-align: center;
+}
+
+.toolbar-btn-badge {
+  position: relative;
+  width: auto;
+  min-width: 32px;
+  padding: 0 4px;
+  gap: 3px;
 }
 
 .nav-running-dot {
@@ -1195,16 +1165,6 @@ button {
   flex: 1;
 }
 
-.progress-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  margin: -12px -18px 0;
-  padding: 4px 10px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-}
-
 .toolbar-btn {
   border: none;
   background: none;
@@ -1323,7 +1283,7 @@ button {
   flex: 1;
   /* Full-bleed like the approved mockup: sidebar panel touches
      the window edges below the toolbar. */
-  margin: -2px -18px -12px;
+  margin: -2px -16px -10px;
 }
 
 .jobs-sidebar {
@@ -1393,7 +1353,7 @@ button {
   flex-direction: column;
   gap: 7px;
   min-height: 0;
-  padding: 12px 18px 12px 16px;
+  padding: 10px 16px 10px 14px;
 }
 
 .progress-tabs {

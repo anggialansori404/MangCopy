@@ -2,7 +2,7 @@ import type { Dispatch, SetStateAction } from "react";
 import type { QueueSnapshot } from "../lib/api";
 import type { UpdateUiState } from "../lib/updater";
 import type { Phase } from "../views/CopyView";
-import type { View } from "./MenuBar";
+import type { View } from "./Toolbar";
 
 interface AppBannersProps {
   error: string | null;

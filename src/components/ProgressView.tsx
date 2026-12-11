@@ -1,12 +1,12 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type {
   HistoryEntry,
-  OnFinishAction,
   Operation,
   QueueSnapshot,
   VerifyMode,
 } from "../lib/api";
-import { baseName, formatDuration, humanBytes, humanSpeed, parentDir, shortHash } from "../lib/format";
+import { formatDuration, humanBytes, humanSpeed, parentDir, shortHash } from "../lib/format";
+import JobsSidebar from "./JobsSidebar";
 import type { FileRow, Progress } from "../views/CopyView";
 
 export interface ProgressViewProps {
@@ -14,7 +14,6 @@ export interface ProgressViewProps {
   finished?: boolean;
   onNewJob?: () => void;
   expanded: boolean;
-  onToggleExpanded: () => void;
   operation: Operation;
   destination: string;
   rows: FileRow[];
@@ -30,7 +29,6 @@ export interface ProgressViewProps {
   verifyMode: VerifyMode;
   conflictPolicy: string;
   parallelSmallFiles: boolean;
-  onFinishAction: OnFinishAction;
   queue: QueueSnapshot;
   history: HistoryEntry[];
   jobLog: string[];
@@ -40,10 +38,6 @@ export interface ProgressViewProps {
   onToggleUnattended: (enabled: boolean) => void;
   onToggleVerify: (enabled: boolean) => void;
   onVerifyModeChange: (mode: VerifyMode) => void;
-  onOnFinishChange: (action: OnFinishAction) => void;
-  onAddFiles: () => void;
-  onOpenView: (view: "queue" | "history" | "settings") => void;
-  onAbout: () => void;
 }
 
 type Tab = "files" | "target" | "options" | "status" | "log";
@@ -96,11 +90,10 @@ function matchesFilter(row: FileRow, filter: Filter): boolean {
  */
 export default function ProgressView(props: ProgressViewProps) {
   const {
-    finished, onNewJob, expanded, onToggleExpanded, operation, destination, rows, progress, pct, speed, eta,
+    finished, onNewJob, expanded, operation, destination, rows, progress, pct, speed, eta,
     elapsed, paused, conflictWaiting, unattended, verifyEnabled, verifyMode, conflictPolicy,
-    parallelSmallFiles, onFinishAction, queue, history, jobLog, onPauseResume, onSkipFile,
-    onStop, onToggleUnattended, onToggleVerify, onVerifyModeChange, onOnFinishChange,
-    onAddFiles, onOpenView, onAbout,
+    parallelSmallFiles, queue, history, jobLog, onPauseResume, onSkipFile,
+    onStop, onToggleUnattended, onToggleVerify, onVerifyModeChange,
   } = props;
   const [tab, setTab] = useState<Tab>("files");
   const [filter, setFilter] = useState<Filter>("all");
@@ -164,8 +157,6 @@ export default function ProgressView(props: ProgressViewProps) {
     }),
     [rows],
   );
-
-  const lastDone = history[0] ?? null;
 
   const progressBlock = (
     <>
@@ -272,139 +263,21 @@ export default function ProgressView(props: ProgressViewProps) {
 
   return (
     <div className="progress-view">
-      <div className="progress-toolbar">
-        <button
-          className={`toolbar-btn${expanded ? " active" : ""}`}
-          title={expanded ? "Compact view" : "Expanded view (jobs + file list)"}
-          onClick={onToggleExpanded}
-        >
-          <i className="bi bi-layout-sidebar" aria-hidden />
-        </button>
-        <button className="toolbar-btn" title="Add files to queue" onClick={onAddFiles}>
-          <i className="bi bi-plus-circle" aria-hidden />
-        </button>
-        <button className="toolbar-btn" title="History" onClick={() => onOpenView("history")}>
-          <i className="bi bi-clock-history" aria-hidden />
-        </button>
-        <button className="toolbar-btn" title="Queue" onClick={() => onOpenView("queue")}>
-          <i className="bi bi-list-ul" aria-hidden />
-        </button>
-        <button className="toolbar-btn" title="Settings" onClick={() => onOpenView("settings")}>
-          <i className="bi bi-gear" aria-hidden />
-        </button>
-        <button className="toolbar-btn" title="About MangCopy" onClick={onAbout}>
-          <i className="bi bi-info-circle" aria-hidden />
-        </button>
-        <span className="progress-controls-spacer" />
-        <label className="on-finish">
-          On finish:
-          <select
-            className="select on-finish-select"
-            value={onFinishAction}
-            onChange={(e) => onOnFinishChange(e.target.value as OnFinishAction)}
-          >
-            <option value="keep">keep app open</option>
-            <option value="close">close MangCopy</option>
-            <option value="sleep">sleep</option>
-            <option value="shutdown">shutdown</option>
-          </select>
-        </label>
-      </div>
-
       {!expanded && <div className="progress-compact">{progressBlock}</div>}
 
       {expanded && (
         <div className="progress-expanded">
-          <aside className="jobs-sidebar">
-            <div className="section-label">
-              <span>Jobs</span>
-            </div>
-            <div className="job-card active">
-              <div className="job-card-title">
-                <span>
-                  {operation === "move" ? "Moving" : "Copying"} ({pct.toFixed(1)} %)
-                </span>
-                <i className="bi bi-play-fill job-card-icon" aria-hidden />
-              </div>
-              <div className="progress-track slim">
-                <div className="progress-fill" style={{ width: `${pct}%` }} />
-              </div>
-              <div className="job-card-row">
-                <span title={currentRow?.source}>
-                  {currentRow ? parentDir(currentRow.source) + "\\" : "—"}
-                </span>
-                <span className="tnum">{rows.length}</span>
-              </div>
-              <div className="job-card-row">
-                <span title={destination}>{destination}</span>
-                <span className="tnum">{humanBytes(progress.bytesTotal)}</span>
-              </div>
-            </div>
-            {queue.waiting.map((job) => (
-              <div className="job-card" key={job.id}>
-                <div className="job-card-title">
-                  <span>
-                    {job.request
-                      ? `${job.request.operation === "move" ? "Move" : "Copy"} — queued`
-                      : "Needs setup"}
-                  </span>
-                  <i className="bi bi-hourglass-split job-card-icon muted" aria-hidden />
-                </div>
-                <div className="job-card-row">
-                  <span>
-                    {job.request
-                      ? job.request.sources.map((s) => baseName(s)).join(", ")
-                      : "Waiting for destination"}
-                  </span>
-                  <span className="tnum">
-                    {job.totalSize ? humanBytes(job.totalSize) : ""}
-                  </span>
-                </div>
-                <div className="job-card-row">
-                  <span>{job.request?.destinationDir ?? ""}</span>
-                  <span />
-                </div>
-              </div>
-            ))}
-            {lastDone && (
-              <div className="job-card">
-                <div className="job-card-title">
-                  <span>
-                    {lastDone.operation === "move" ? "Move" : "Copy"} —{" "}
-                    {lastDone.outcome === "success"
-                      ? "Done"
-                      : lastDone.outcome === "cancelled"
-                        ? "Cancelled"
-                        : "Finished with problems"}
-                  </span>
-                  <i
-                    className={`bi ${
-                      lastDone.outcome === "success"
-                        ? "bi-check-lg status-done"
-                        : "bi-exclamation-triangle-fill status-warn"
-                    } job-card-icon`}
-                    aria-hidden
-                  />
-                </div>
-                <div className="progress-track slim">
-                  <div
-                    className="progress-fill done"
-                    style={{ width: "100%" }}
-                  />
-                </div>
-                <div className="job-card-row">
-                  <span title={lastDone.sources.join(", ")}>
-                    {lastDone.sources.map((s) => baseName(s)).join(", ")}
-                  </span>
-                  <span className="tnum">{lastDone.totalFiles}</span>
-                </div>
-                <div className="job-card-row">
-                  <span title={lastDone.destinationDir}>{lastDone.destinationDir}</span>
-                  <span className="tnum">{humanBytes(lastDone.totalBytes)}</span>
-                </div>
-              </div>
-            )}
-          </aside>
+          <JobsSidebar
+            activeJob
+            finished={finished ?? false}
+            operation={operation}
+            destination={destination}
+            rows={rows}
+            progress={progress}
+            pct={pct}
+            queue={queue}
+            history={history}
+          />
 
           <div className="progress-main">
             {progressBlock}

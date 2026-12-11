@@ -4,7 +4,8 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { exit } from "@tauri-apps/plugin-process";
 import { AppBanners } from "./components/AppBanners";
-import { MenuBar, type MenuDef, type View } from "./components/MenuBar";
+import { Toolbar, type ToolbarMenuItem, type View } from "./components/Toolbar";
+import JobsSidebar from "./components/JobsSidebar";
 import ConflictDialog from "./components/ConflictDialog";
 import { useShellIntegration } from "./hooks/useShellIntegration";
 import { useUpdater } from "./hooks/useUpdater";
@@ -134,6 +135,7 @@ export default function App() {
   const [elapsed, setElapsed] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [progressExpanded, setProgressExpanded] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [unattended, setUnattendedState] = useState(false);
   const [verifyEnabled, setVerifyEnabledState] = useState(false);
   const [jobLog, setJobLog] = useState<string[]>([]);
@@ -817,7 +819,7 @@ export default function App() {
   // restores the size the user had before.
   useEffect(() => {
     const win = getCurrentWindow();
-    if (phase === "running" && progressExpanded) {
+    if ((phase === "running" || phase === "done") && progressExpanded) {
       void (async () => {
         try {
           const size = await win.innerSize();
@@ -1153,106 +1155,70 @@ export default function App() {
   };
 
   const running = phase === "running";
-  const menus: MenuDef[] = [
+  const addItems: ToolbarMenuItem[] = [
     {
-      label: "File",
-      items: [
-        { label: "Add files…", shortcut: "Ctrl+O", disabled: running, onSelect: () => void pickFiles() },
-        { label: "Add folder…", disabled: running, onSelect: () => void pickFolder() },
-        {
-          label: "Paste from clipboard",
-          shortcut: "Ctrl+V",
-          disabled: running,
-          onSelect: () => void pasteFromClipboard(),
-        },
-        {
-          label: "Clear sources",
-          disabled: running || sources.length === 0,
-          onSelect: clearSources,
-        },
-        { separator: true },
-        { label: "Quit", shortcut: "Ctrl+Q", onSelect: () => void exit(0) },
-      ],
+      label: "New copy job",
+      shortcut: "Ctrl+1",
+      onSelect: () => setView("copy"),
+    },
+    { separator: true },
+    { label: running ? "Add files to queue…" : "Add files…", shortcut: "Ctrl+O", onSelect: () => { if (running) void addFilesToQueueDuringRun(); else { setView("copy"); void pickFiles(); } } },
+    { label: "Add folder…", disabled: running, onSelect: () => { setView("copy"); void pickFolder(); } },
+    {
+      label: "Paste from clipboard",
+      shortcut: "Ctrl+V",
+      disabled: running,
+      onSelect: () => void pasteFromClipboard(),
     },
     {
-      label: "Edit",
-      items: [
-        {
-          label: "Copy operation",
-          checked: operation === "copy",
-          disabled: running,
-          onSelect: () => changeOperation("copy"),
-        },
-        {
-          label: "Move operation",
-          checked: operation === "move",
-          disabled: running,
-          onSelect: () => changeOperation("move"),
-        },
-        { separator: true },
-        {
-          label: "Preferences…",
-          shortcut: "Ctrl+,",
-          onSelect: () => {
-            setView("settings");
-            void refreshShellStatus();
-          },
-        },
-      ],
+      label: "Clear sources",
+      disabled: running || sources.length === 0,
+      onSelect: clearSources,
+    },
+    { separator: true },
+    { label: "Quit", shortcut: "Ctrl+Q", onSelect: () => void exit(0) },
+  ];
+  const gearItems: ToolbarMenuItem[] = [
+    {
+      label: "Settings",
+      shortcut: "Ctrl+,",
+      checked: view === "settings",
+      onSelect: () => {
+        setView("settings");
+        void refreshShellStatus();
+      },
+    },
+    { separator: true },
+    { label: "Check for updates", onSelect: () => void runUpdateCheck(true) },
+    {
+      label: "Open log folder",
+      onSelect: () => void openAppDataFolder().catch((e) => setError(String(e))),
     },
     {
-      label: "View",
-      items: [
-        ...(["copy", "queue", "history", "settings"] as View[]).map((target, index) => ({
-          label: target[0].toUpperCase() + target.slice(1),
-          shortcut: `Ctrl+${index + 1}`,
-          checked: view === target,
-          onSelect: () => {
-            setView(target);
-            if (target === "settings") void refreshShellStatus();
-          },
-        })),
-        { separator: true },
-        {
-          label: "Dark theme",
-          checked: effectiveTheme === "dark",
-          onSelect: () =>
-            void changeSettings({
-              ...settingsRef.current,
-              theme: effectiveTheme === "dark" ? "light" : "dark",
-            }),
-        },
-      ],
+      label: "Explorer context menu",
+      checked: shellStatus?.enabled ?? false,
+      disabled: !shellStatus?.supported || shellBusy,
+      onSelect: () => void toggleShellIntegration(!(shellStatus?.enabled ?? false)),
     },
+    { separator: true },
     {
-      label: "Tools",
-      items: [
-        { label: "Check for updates", onSelect: () => void runUpdateCheck(true) },
-        {
-          label: "Open log folder",
-          onSelect: () => void openAppDataFolder().catch((e) => setError(String(e))),
-        },
-        { separator: true },
-        {
-          label: "Explorer context menu",
-          checked: shellStatus?.enabled ?? false,
-          disabled: !shellStatus?.supported || shellBusy,
-          onSelect: () => void toggleShellIntegration(!(shellStatus?.enabled ?? false)),
-        },
-      ],
+      label: "Dark theme",
+      checked: effectiveTheme === "dark",
+      onSelect: () =>
+        void changeSettings({
+          ...settingsRef.current,
+          theme: effectiveTheme === "dark" ? "light" : "dark",
+        }),
     },
+  ];
+  const infoItems: ToolbarMenuItem[] = [
+    { label: "About MangCopy", onSelect: () => setAboutOpen(true) },
     {
-      label: "Help",
-      items: [
-        { label: "About MangCopy", onSelect: () => setAboutOpen(true) },
-        {
-          label: "GitHub repository",
-          onSelect: () =>
-            void openProjectUrl("https://github.com/anggialansori404/MangCopy").catch((e) =>
-              setError(String(e)),
-            ),
-        },
-      ],
+      label: "GitHub repository",
+      onSelect: () =>
+        void openProjectUrl("https://github.com/anggialansori404/MangCopy").catch((e) =>
+          setError(String(e)),
+        ),
     },
   ];
 
@@ -1260,17 +1226,79 @@ export default function App() {
 
   return (
     <div className="app">
-      {!progressVisible && (
-      <MenuBar
-        menus={menus}
+      <Toolbar
         view={view}
-        setView={setView}
-        queue={queue}
-        phase={phase}
-        onOpenSettings={() => void refreshShellStatus()}
-      />
-      )}
+        sidebarOpen={progressVisible ? progressExpanded : sidebarOpen}
+        onToggleSidebar={() => {
+          if (progressVisible) setProgressExpanded((v) => !v);
+          else setSidebarOpen((v) => !v);
+        }}
+        addItems={addItems}
+        gearItems={gearItems}
+        infoItems={infoItems}
+        queueWaiting={queue.waiting.length}
+        jobRunning={phase === "running"}
+        onOpenView={(target) => {
+          setView(target);
+          if (target === "settings") void refreshShellStatus();
+        }}
+      >
+        {phase !== "setup" ? (
+          <label className="on-finish">
+            On finish:
+            <select
+              className="select on-finish-select"
+              value={settings.onFinishAction}
+              onChange={(e) =>
+                void changeSettings({
+                  ...settingsRef.current,
+                  onFinishAction: e.target.value as OnFinishAction,
+                })
+              }
+            >
+              <option value="keep">keep app open</option>
+              <option value="close">close MangCopy</option>
+              <option value="sleep">sleep</option>
+              <option value="shutdown">shutdown</option>
+            </select>
+          </label>
+        ) : (
+          <>
+            <span className="toolbar-version">{appVersion ? `v${appVersion}` : ""}</span>
+            <button
+              className="toolbar-btn"
+              title={effectiveTheme === "dark" ? "Light theme" : "Dark theme"}
+              aria-label="Toggle theme"
+              onClick={() =>
+                void changeSettings({
+                  ...settingsRef.current,
+                  theme: effectiveTheme === "dark" ? "light" : "dark",
+                })
+              }
+            >
+              <i
+                className={`bi ${effectiveTheme === "dark" ? "bi-sun" : "bi-moon"}`}
+                aria-hidden
+              />
+            </button>
+          </>
+        )}
+      </Toolbar>
 
+      <div className="shell-body">
+      {sidebarOpen && !progressVisible && (
+        <JobsSidebar
+          activeJob={phase !== "setup"}
+          finished={phase === "done"}
+          operation={operation}
+          destination={destination}
+          rows={rows}
+          progress={progress}
+          pct={pct}
+          queue={queue}
+          history={history}
+        />
+      )}
       <main className="app-main">
         {onFinishCountdown && (
           <div className="notice-banner on-finish-banner" role="alert">
@@ -1308,7 +1336,6 @@ export default function App() {
             finished={phase === "done"}
             onNewJob={reset}
             expanded={progressExpanded}
-            onToggleExpanded={() => setProgressExpanded((v) => !v)}
             operation={operation}
             destination={destination}
             rows={rows}
@@ -1324,7 +1351,6 @@ export default function App() {
             verifyMode={verifyMode}
             conflictPolicy={conflictPolicy}
             parallelSmallFiles={settings.parallelSmallFiles}
-            onFinishAction={settings.onFinishAction}
             queue={queue}
             history={history}
             jobLog={jobLog}
@@ -1348,15 +1374,6 @@ export default function App() {
             onToggleUnattended={toggleUnattended}
             onToggleVerify={toggleVerify}
             onVerifyModeChange={changeVerifyModeDuringJob}
-            onOnFinishChange={(action) =>
-              void changeSettings({ ...settingsRef.current, onFinishAction: action })
-            }
-            onAddFiles={() => void addFilesToQueueDuringRun()}
-            onOpenView={(target) => {
-              setView(target);
-              if (target === "settings") void refreshShellStatus();
-            }}
-            onAbout={() => setAboutOpen(true)}
           />
         )}
         {view === "copy" && !progressVisible && <CopyView {...copyViewProps} />}
@@ -1416,6 +1433,7 @@ export default function App() {
           />
         )}
       </main>
+      </div>
 
       {((view === "copy" && !progressVisible) || (phase === "running" && view !== "copy")) && (
       <footer className="app-footer">
