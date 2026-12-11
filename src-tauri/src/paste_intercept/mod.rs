@@ -36,9 +36,10 @@ mod hook;
 
 #[allow(unused_imports)] // re-exported public API; hook uses decision:: directly
 pub use decision::{
-    choose_shell_window, classify_window_class, decide, file_url_to_path, is_ctrl_v_candidate,
-    parse_drop_effect, paste_outcome, Decision, DropEffect, ForegroundKind, KeyEvent, PasteOutcome,
-    ShellWindowCandidate, DROPEFFECT_COPY, DROPEFFECT_MOVE, VK_V,
+    choose_shell_window, choose_shell_window_with_reason, choose_uia_destination,
+    classify_window_class, decide, file_url_to_path, is_ctrl_v_candidate, normalize_folder_path,
+    parse_drop_effect, paste_outcome, paths_equal, Decision, DropEffect, ForegroundKind, KeyEvent,
+    PasteOutcome, ShellWindowCandidate, DROPEFFECT_COPY, DROPEFFECT_MOVE, VK_V,
 };
 
 use crate::launch::LaunchJobDto;
@@ -178,13 +179,17 @@ fn handle_intercept<F>(
     };
     let destination = folder.filter(|path| Path::new(path).is_dir());
     if let Some(diag) = diag {
+        for line in &diag.lines {
+            log.write(line);
+        }
         log.write(&format!(
             "folder resolution: shell_windows={} candidates={} \
-             visible_views={} with_path={} destination={}",
+             visible_views={} with_path={} method={} destination={}",
             diag.shell_windows,
             diag.candidates,
             diag.visible_views,
             diag.with_path,
+            diag.method,
             destination.as_deref().unwrap_or("<unresolved>")
         ));
     }

@@ -122,8 +122,22 @@ pub fn parse_drop_effect(bytes: &[u8]) -> DropEffect {
 pub struct ShellWindowCandidate {
     /// Entry's frame HWND equals the foreground window.
     pub hwnd_matches: bool,
-    /// Entry's shell view window is visible (active tab).
+    /// Entry's shell view window is visible (active tab). Relaxed
+    /// signal (v0.6.3): `IsWindowVisible` alone counts; the old
+    /// additional child-of-frame requirement is only logged, since
+    /// inactive tab views are hidden either way.
     pub view_visible: bool,
+    /// The frame's keyboard-focus window is the entry's shell view
+    /// or a descendant of it.
+    pub focus_within: bool,
+    /// Entry's shell view sits under a visible `ShellTabWindowClass`
+    /// tab window of the frame.
+    pub tab_visible: bool,
+    /// Shell view window handle, when the COM chain yielded one.
+    /// Several entries reporting the *same* view handle means the
+    /// chain resolved the shared top-level browser, so visibility
+    /// signals from it cannot discriminate between tabs.
+    pub view_hwnd: Option<isize>,
     /// `IWebBrowserApp::Visible` for the entry.
     pub browser_visible: bool,
     /// Resolved filesystem folder, when the entry has one.
@@ -133,43 +147,138 @@ pub struct ShellWindowCandidate {
 /// Choose which shell-window entry is the foreground Explorer folder.
 ///
 /// Returns `None` when the choice would be a guess (several matching
-/// entries, none provably active): the caller then re-injects Ctrl+V
-/// and lets Windows paste, rather than sending files to a wrong
-/// folder (the v0.6.0 bug: first HWND match won, which could be an
-/// inactive Downloads tab while the user stood in another folder).
+/// entries, none provably active): the caller then tries the UIA
+/// address-bar fallback and otherwise opens the GUI in needs-setup
+/// state, rather than sending files to a wrong folder (the v0.6.0
+/// bug: first HWND match won, which could be an inactive Downloads
+/// tab while the user stood in another folder).
+#[allow(dead_code)] // thin wrapper kept for tests / callers not needing the reason
 pub fn choose_shell_window(candidates: &[ShellWindowCandidate]) -> Option<usize> {
+    choose_shell_window_with_reason(candidates).0
+}
+
+/// [`choose_shell_window`] plus a short reason for the intercept log.
+pub fn choose_shell_window_with_reason(
+    candidates: &[ShellWindowCandidate],
+) -> (Option<usize>, &'static str) {
     let matching: Vec<usize> = candidates
         .iter()
         .enumerate()
         .filter(|(_, candidate)| candidate.hwnd_matches && candidate.path.is_some())
         .map(|(index, _)| index)
         .collect();
+    if matching.is_empty() {
+        return (None, "no matching candidate with a path");
+    }
     if matching.len() == 1 {
-        return Some(matching[0]);
+        return (Some(matching[0]), "sole matching candidate");
     }
-    let visible_views: Vec<usize> = matching
-        .iter()
-        .copied()
-        .filter(|&index| candidates[index].view_visible)
-        .collect();
-    if visible_views.len() == 1 {
-        return Some(visible_views[0]);
+    // A signal only discriminates when exactly one matching entry
+    // carries it. Two visible views (or two entries sharing one
+    // top-level view handle) is ambiguous, not "first one wins".
+    let sole = |signal: fn(&ShellWindowCandidate) -> bool| -> Option<usize> {
+        let hits: Vec<usize> = matching
+            .iter()
+            .copied()
+            .filter(|&index| signal(&candidates[index]))
+            .collect();
+        (hits.len() == 1).then(|| hits[0])
+    };
+    if let Some(index) = sole(|candidate| candidate.focus_within) {
+        return (Some(index), "sole candidate containing keyboard focus");
     }
-    if visible_views.len() > 1 {
-        // Several visible views under one frame should not happen;
-        // the first is the best available signal, still better than
-        // an arbitrary inactive tab.
-        return Some(visible_views[0]);
+    if let Some(index) = sole(|candidate| candidate.view_visible) {
+        return (Some(index), "sole candidate with a visible shell view");
     }
-    let visible_browsers: Vec<usize> = matching
-        .iter()
-        .copied()
-        .filter(|&index| candidates[index].browser_visible)
-        .collect();
-    if visible_browsers.len() == 1 {
-        return Some(visible_browsers[0]);
+    if let Some(index) = sole(|candidate| candidate.tab_visible) {
+        return (Some(index), "sole candidate under a visible tab window");
     }
-    None
+    if let Some(index) = sole(|candidate| candidate.browser_visible) {
+        return (Some(index), "sole visible browser entry");
+    }
+    (None, "ambiguous: no sole active-tab signal")
+}
+
+/// Normalize text that might be a folder path from the Explorer
+/// address bar (UIA value/name) into a Windows path, or `None`
+/// when it is not path-shaped (special-folder display names like
+/// "This PC" or "Downloads", breadcrumb text, search queries).
+/// Existence is the caller's check; this is shape only.
+pub fn normalize_folder_path(text: &str) -> Option<String> {
+    let text = text.trim().trim_matches('"').trim();
+    if text.is_empty() || text.contains(['<', '>', '"', '|', '?', '*', '\n', '\r']) {
+        return None;
+    }
+    if let Some(path) = file_url_to_path(text) {
+        return Some(trim_trailing_separators(&path));
+    }
+    let path = text.replace('/', "\\");
+    let bytes = path.as_bytes();
+    let is_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let is_unc = path.starts_with("\\\\") && path[2..].contains('\\');
+    if is_drive && (bytes.len() == 2 || bytes[2] == b'\\') {
+        let path = if bytes.len() == 2 {
+            format!("{path}\\")
+        } else {
+            path
+        };
+        Some(trim_trailing_separators(&path))
+    } else if is_unc {
+        Some(trim_trailing_separators(&path))
+    } else {
+        None
+    }
+}
+
+fn trim_trailing_separators(path: &str) -> String {
+    let mut path = path.to_string();
+    // Keep a drive root ("D:\") intact; strip elsewhere.
+    while path.len() > 3 && path.ends_with('\\') {
+        path.pop();
+    }
+    path
+}
+
+/// Case-insensitive Windows path equality, trailing-separator
+/// insensitive.
+pub fn paths_equal(a: &str, b: &str) -> bool {
+    trim_trailing_separators(&a.replace('/', "\\"))
+        .to_lowercase()
+        .eq(&trim_trailing_separators(&b.replace('/', "\\")).to_lowercase())
+}
+
+/// Pick a destination from UIA address-bar texts (priority order:
+/// address-like elements first) when COM tab selection was
+/// ambiguous. A text matching one of the COM candidates' paths
+/// wins and returns that candidate's path verbatim; otherwise a
+/// single distinct existing folder is used (it is the folder the
+/// user sees in the address bar). Several distinct existing
+/// folders with no candidate match would be a guess: `None`.
+pub fn choose_uia_destination(
+    texts: &[String],
+    candidate_paths: &[Option<String>],
+    is_dir: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let mut existing: Vec<String> = Vec::new();
+    for text in texts {
+        let Some(path) = normalize_folder_path(text) else {
+            continue;
+        };
+        if !is_dir(&path) {
+            continue;
+        }
+        if let Some(candidate) = candidate_paths
+            .iter()
+            .flatten()
+            .find(|candidate| paths_equal(candidate, &path))
+        {
+            return Some(candidate.clone());
+        }
+        if !existing.iter().any(|seen| paths_equal(seen, &path)) {
+            existing.push(path);
+        }
+    }
+    (existing.len() == 1).then(|| existing.remove(0))
 }
 
 /// What the worker does after swallowing a Ctrl+V.
@@ -374,6 +483,9 @@ mod tests {
         ShellWindowCandidate {
             hwnd_matches: true,
             view_visible,
+            focus_within: false,
+            tab_visible: false,
+            view_hwnd: None,
             browser_visible,
             path: Some(path.to_string()),
         }
@@ -423,12 +535,18 @@ mod tests {
             ShellWindowCandidate {
                 hwnd_matches: false,
                 view_visible: true,
+                focus_within: false,
+                tab_visible: false,
+                view_hwnd: None,
                 browser_visible: true,
                 path: Some("C:\\Users\\anggi\\Downloads".to_string()),
             },
             ShellWindowCandidate {
                 hwnd_matches: true,
                 view_visible: true,
+                focus_within: false,
+                tab_visible: false,
+                view_hwnd: None,
                 browser_visible: true,
                 path: None,
             },
@@ -436,6 +554,128 @@ mod tests {
         ];
         assert_eq!(choose_shell_window(&candidates), Some(2));
         assert_eq!(choose_shell_window(&[]), None);
+    }
+
+    #[test]
+    fn two_visible_views_are_ambiguous_not_first_wins() {
+        // v0.6.3: several visible views under one frame (e.g. both
+        // entries resolving the shared top-level browser's active
+        // view) must not pick the first; UIA/needs-setup decides.
+        let mut first = candidate(true, true, "C:\\Users\\anggi\\Downloads");
+        first.view_hwnd = Some(0x1000);
+        let mut second = candidate(true, true, "D:\\Software\\Utilitas");
+        second.view_hwnd = Some(0x1000);
+        let candidates = vec![first, second];
+        let (chosen, reason) = choose_shell_window_with_reason(&candidates);
+        assert_eq!(chosen, None);
+        assert!(reason.starts_with("ambiguous"), "{reason}");
+    }
+
+    #[test]
+    fn sole_focus_or_tab_signal_chooses_active_tab() {
+        // User's v0.6.2 log state: 2 candidates, 0 visible views.
+        // Focus/tab signals must still discriminate when present.
+        let mut focused = candidate(false, true, "D:\\Software\\Utilitas");
+        focused.focus_within = true;
+        let candidates = vec![
+            candidate(false, true, "C:\\Users\\anggi\\Downloads"),
+            focused,
+        ];
+        assert_eq!(choose_shell_window(&candidates), Some(1));
+
+        let mut tabbed = candidate(false, true, "D:\\Software\\Utilitas");
+        tabbed.tab_visible = true;
+        let candidates = vec![
+            candidate(false, true, "C:\\Users\\anggi\\Downloads"),
+            tabbed,
+        ];
+        assert_eq!(choose_shell_window(&candidates), Some(1));
+    }
+
+    #[test]
+    fn zero_visible_views_stay_ambiguous_for_uia_fallback() {
+        // Exact v0.6.2 intercept.log state: candidates=2,
+        // visible_views=0, with_path=2, both browsers visible.
+        let candidates = vec![
+            candidate(false, true, "C:\\Users\\anggi\\Downloads"),
+            candidate(false, true, "D:\\Software\\Utilitas"),
+        ];
+        assert_eq!(choose_shell_window(&candidates), None);
+    }
+
+    #[test]
+    fn normalize_folder_path_shapes() {
+        assert_eq!(
+            normalize_folder_path("D:\\Software\\Utilitas"),
+            Some("D:\\Software\\Utilitas".to_string())
+        );
+        assert_eq!(
+            normalize_folder_path("  \"D:/Software/Utilitas/\" "),
+            Some("D:\\Software\\Utilitas".to_string())
+        );
+        assert_eq!(normalize_folder_path("D:"), Some("D:\\".to_string()));
+        assert_eq!(normalize_folder_path("D:\\"), Some("D:\\".to_string()));
+        assert_eq!(
+            normalize_folder_path("\\\\server\\share\\folder\\"),
+            Some("\\\\server\\share\\folder".to_string())
+        );
+        assert_eq!(
+            normalize_folder_path("file:///D:/Software/Utilitas"),
+            Some("D:\\Software\\Utilitas".to_string())
+        );
+        // Special-folder display names and search text are not paths.
+        assert_eq!(normalize_folder_path("This PC"), None);
+        assert_eq!(normalize_folder_path("Downloads"), None);
+        assert_eq!(normalize_folder_path("Search Utilitas"), None);
+        assert_eq!(normalize_folder_path(""), None);
+        assert_eq!(normalize_folder_path("D:Software"), None);
+    }
+
+    #[test]
+    fn uia_destination_prefers_candidate_match() {
+        let candidates = vec![
+            Some("C:\\Users\\anggi\\Downloads".to_string()),
+            Some("D:\\Software\\Utilitas".to_string()),
+        ];
+        // Address bar shows the active tab, case/trailing-slash aside.
+        let texts = vec![
+            "Search Utilitas".to_string(),
+            "d:\\software\\utilitas\\".to_string(),
+        ];
+        assert_eq!(
+            choose_uia_destination(&texts, &candidates, |_| true),
+            Some("D:\\Software\\Utilitas".to_string())
+        );
+    }
+
+    #[test]
+    fn uia_destination_uses_single_existing_non_candidate() {
+        let candidates = vec![Some("C:\\Users\\anggi\\Downloads".to_string()), None];
+        let texts = vec!["E:\\Archive\\2026".to_string()];
+        assert_eq!(
+            choose_uia_destination(&texts, &candidates, |path| path == "E:\\Archive\\2026"),
+            Some("E:\\Archive\\2026".to_string())
+        );
+        // Nonexistent path-shaped text is not a destination.
+        assert_eq!(choose_uia_destination(&texts, &candidates, |_| false), None);
+    }
+
+    #[test]
+    fn uia_destination_rejects_multiple_distinct_existing() {
+        let texts = vec![
+            "D:\\Software\\Utilitas".to_string(),
+            "C:\\Users\\anggi\\Downloads".to_string(),
+        ];
+        assert_eq!(choose_uia_destination(&texts, &[], |_| true), None);
+        // Same folder twice (value + name) is one distinct path.
+        let texts = vec![
+            "D:\\Software\\Utilitas".to_string(),
+            "d:\\software\\utilitas\\".to_string(),
+        ];
+        assert_eq!(
+            choose_uia_destination(&texts, &[], |_| true),
+            Some("D:\\Software\\Utilitas".to_string())
+        );
     }
 
     #[test]
