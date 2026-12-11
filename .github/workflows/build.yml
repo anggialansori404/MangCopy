@@ -43,8 +43,10 @@ jobs:
           if (-not (Test-Path target/release/MangCopyShell.dll)) {
             throw "MangCopyShell.dll was not produced in target/release"
           }
+      # Updater artifacts need the signing key, which only the release
+      # workflow provides; plain push builds skip them.
       - name: Build Tauri app (NSIS installer)
-        run: npm run tauri -- build
+        run: npm run tauri -- build --config '{"bundle":{"createUpdaterArtifacts":false}}'
       # Version comes from tauri.conf.json (single source of truth).
       # The NSIS installer is already named MangCopy_<version>_x64-setup.exe
       # by Tauri; the raw exe gets the same treatment here.

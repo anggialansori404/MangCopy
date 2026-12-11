@@ -127,6 +127,16 @@ export function getQueue(): Promise<QueueSnapshot> {
   return invoke("get_queue");
 }
 
+export interface JobState {
+  running: boolean;
+  lastFinished: { jobId: number; report: JobReport } | null;
+}
+
+/** Backend job state, for recovering if a jobFinished event is lost. */
+export function getJobState(): Promise<JobState> {
+  return invoke("get_job_state");
+}
+
 export function startQueue(): Promise<QueueSnapshot> {
   return invoke("start_queue_cmd");
 }
@@ -244,6 +254,7 @@ export interface Settings {
   queueAutoAdvance: boolean;
   completionSound: boolean;
   closeToTray: boolean;
+  autoCheckUpdates: boolean;
 }
 
 export function getSettings(): Promise<Settings> {

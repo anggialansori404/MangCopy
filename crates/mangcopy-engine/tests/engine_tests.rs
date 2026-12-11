@@ -615,3 +615,76 @@ fn plan_files_expands_without_copying() {
     assert_eq!(planned[1].size, 9);
     assert!(!dest.exists(), "planning must not create anything");
 }
+
+/// Regression (v0.4.0 paste bug): "Paste with MangCopy" of one small
+/// file into a folder that already contains it, under the default
+/// settings (conflict Ask, verify off). The event stream must run
+/// Conflict -> answer Overwrite -> FileDone -> final Progress ->
+/// JobFinished, in that order, and terminate — the UI wedged at 100%
+/// when the finished transition never landed.
+#[test]
+fn paste_into_existing_file_ask_overwrite_finishes() {
+    let tmp = tempdir();
+    let src = tmp.path().join("in/gwwafin-log20260715.log");
+    let contents = vec![b'x'; 152 * 1024];
+    write_file(&src, &contents);
+    let dest = tmp.path().join("USSI");
+    write_file(&dest.join("gwwafin-log20260715.log"), b"old log");
+
+    let mut job = spec(vec![src], &dest);
+    job.operation = Operation::Copy;
+    job.conflict_policy = ConflictPolicy::Ask;
+    job.verify_mode = VerifyMode::None;
+
+    let running = start_job(job);
+    let mut sequence: Vec<&'static str> = Vec::new();
+    let report = loop {
+        match running.events.recv_timeout(Duration::from_secs(30)) {
+            Ok(Event::JobStarted { .. }) => sequence.push("jobStarted"),
+            Ok(Event::FileStarted { .. }) => sequence.push("fileStarted"),
+            Ok(Event::Conflict { .. }) => {
+                sequence.push("conflict");
+                running
+                    .control
+                    .resolve_conflict(ConflictDecision::Overwrite, false);
+            }
+            Ok(Event::Progress {
+                bytes_done,
+                bytes_total,
+                current_file,
+                ..
+            }) => {
+                if bytes_done == bytes_total && current_file.is_none() && bytes_total > 0 {
+                    sequence.push("finalProgress");
+                }
+            }
+            Ok(Event::FileDone { .. }) => sequence.push("fileDone"),
+            Ok(Event::JobFinished { report }) => {
+                sequence.push("jobFinished");
+                break report;
+            }
+            Ok(_) => {}
+            Err(e) => panic!("event channel failed before JobFinished: {e}; sequence={sequence:?}"),
+        }
+    };
+    let _ = running.join().unwrap();
+
+    assert_eq!(
+        sequence,
+        vec![
+            "jobStarted",
+            "fileStarted",
+            "conflict",
+            "fileDone",
+            "finalProgress",
+            "jobFinished"
+        ],
+        "paste-into-existing flow must terminate with JobFinished"
+    );
+    assert_eq!(report.count(FileStatus::Copied), 1);
+    assert_eq!(report.bytes_done, 152 * 1024);
+    assert_eq!(
+        fs::read(dest.join("gwwafin-log20260715.log")).unwrap(),
+        contents
+    );
+}

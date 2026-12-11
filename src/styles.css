@@ -781,6 +781,18 @@ button {
   line-height: 1.45;
 }
 
+.update-notes {
+  color: var(--muted);
+  white-space: pre-wrap;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.update-progress {
+  margin-top: 8px;
+  max-width: 320px;
+}
+
 .settings-path {
   color: var(--muted);
   font-size: 11px;

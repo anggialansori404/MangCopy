@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getVersion } from "@tauri-apps/api/app";
+import {
+  checkForUpdate,
+  downloadUpdate,
+  installUpdate,
+  type UpdateUiState,
+} from "./lib/updater";
 import ConflictDialog from "./components/ConflictDialog";
 import HistoryView from "./components/HistoryView";
 import QueueView from "./components/QueueView";
@@ -12,6 +19,7 @@ import {
   enqueueJob,
   enqueueLaunch,
   getHistory,
+  getJobState,
   getQueue,
   getSettings,
   onAppError,
@@ -63,6 +71,7 @@ const DEFAULT_SETTINGS: Settings = {
   queueAutoAdvance: true,
   completionSound: false,
   closeToTray: false,
+  autoCheckUpdates: true,
 };
 
 const EMPTY_QUEUE: QueueSnapshot = {
@@ -139,6 +148,9 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [shellStatus, setShellStatus] = useState<ShellIntegrationStatus | null>(null);
   const [shellBusy, setShellBusy] = useState(false);
+  const [appVersion, setAppVersion] = useState("");
+  const [updateState, setUpdateState] = useState<UpdateUiState>({ status: "idle" });
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
 
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
@@ -155,6 +167,16 @@ export default function App() {
   const samplesRef = useRef<{ t: number; bytes: number }[]>([]);
   const speedRef = useRef(0);
   const startedAtRef = useRef(0);
+  // Watchdog state: which job the running view shows, when a
+  // willAdvance finish promised a next job, and since when the view
+  // has looked complete-but-stuck. See the watchdog effect below.
+  const currentJobIdRef = useRef<number | null>(null);
+  const willAdvanceSinceRef = useRef<number | null>(null);
+  const stuckSinceRef = useRef<number | null>(null);
+  const rowsRef = useRef<FileRow[]>([]);
+  rowsRef.current = rows;
+  const progressRef = useRef(progress);
+  progressRef.current = progress;
 
   const effectiveTheme =
     settings.theme === "system" ? (systemDark ? "dark" : "light") : settings.theme;
@@ -388,10 +410,79 @@ export default function App() {
     }
   };
 
+  const runUpdateCheck = useCallback(async (manual: boolean) => {
+    setUpdateState({ status: "checking" });
+    try {
+      const next = await checkForUpdate();
+      setUpdateState(next);
+      if (next.status === "available") setUpdateBannerDismissed(false);
+    } catch (e) {
+      // Auto-check failures stay silent (offline, no release yet);
+      // manual checks report the error in Settings.
+      if (manual) {
+        setUpdateState({ status: "error", message: String(e) });
+      } else {
+        console.warn("MangCopy: update check failed", e);
+        setUpdateState({ status: "idle" });
+      }
+    }
+  }, []);
+
+  const runUpdateDownload = useCallback(async () => {
+    setUpdateState((prev) =>
+      prev.status === "available"
+        ? { status: "downloading", version: prev.version, downloaded: 0, total: null }
+        : prev,
+    );
+    try {
+      await downloadUpdate((downloaded, total) => {
+        setUpdateState((prev) =>
+          prev.status === "downloading" ? { ...prev, downloaded, total } : prev,
+        );
+      });
+      setUpdateState((prev) =>
+        prev.status === "downloading"
+          ? { status: "ready", version: prev.version }
+          : prev,
+      );
+    } catch (e) {
+      setUpdateState({ status: "error", message: String(e) });
+    }
+  }, []);
+
+  const runUpdateInstall = useCallback(async () => {
+    setUpdateState((prev) =>
+      prev.status === "ready" ? { status: "installing", version: prev.version } : prev,
+    );
+    try {
+      // On Windows this exits the app and relaunches after install.
+      await installUpdate();
+    } catch (e) {
+      setUpdateState({ status: "error", message: String(e) });
+    }
+  }, []);
+
+  // Auto-check once per launch, after real settings load, banner only.
+  const autoCheckDoneRef = useRef(false);
+  useEffect(() => {
+    void getVersion().then(setAppVersion).catch(() => setAppVersion(""));
+  }, []);
+  useEffect(() => {
+    if (autoCheckDoneRef.current) return;
+    autoCheckDoneRef.current = true;
+    const timer = window.setTimeout(() => {
+      if (settingsRef.current.autoCheckUpdates) void runUpdateCheck(false);
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [runUpdateCheck]);
+
   const handleEvent = useCallback(
     (event: JobEvent) => {
       switch (event.type) {
         case "jobStarted": {
+          currentJobIdRef.current = event.jobId;
+          willAdvanceSinceRef.current = null;
+          stuckSinceRef.current = null;
           const request = event.job.request;
           if (request) {
             setOperation(request.operation);
@@ -481,14 +572,22 @@ export default function App() {
           });
           break;
         case "jobFinished": {
-          setReport(event.report);
+          // A finished event must ALWAYS transition state, even if the
+          // payload is malformed — never wedge at 100% in the running
+          // view (the v0.4.0 paste bug).
+          const report = event.report ?? null;
+          setReport(report);
           setConflict(null);
           setPaused(false);
+          stuckSinceRef.current = null;
           if (event.willAdvance) {
             // The next queued job is about to start; stay in the
-            // running view. This job's result is in History.
+            // running view. This job's result is in History. The
+            // watchdog recovers if that job never actually starts.
+            willAdvanceSinceRef.current = Date.now();
             setNotice("Job finished — starting the next queued job.");
           } else {
+            willAdvanceSinceRef.current = null;
             setPhase("done");
             phaseRef.current = "done";
           }
@@ -502,7 +601,7 @@ export default function App() {
               bySource.set(row.source, list);
             });
             const next = [...prev];
-            for (const outcome of event.report.outcomes) {
+            for (const outcome of report?.outcomes ?? []) {
               const list = bySource.get(outcome.source);
               if (!list || list.length === 0) continue;
               const i = list.shift() as number;
@@ -521,6 +620,11 @@ export default function App() {
           });
           break;
         }
+        default:
+          // Unknown/malformed events must be visible in logs, never
+          // silently swallowed — a swallowed jobFinished wedges the UI.
+          console.warn("MangCopy: unknown job event", event);
+          break;
       }
     },
     [updateRow],
@@ -538,6 +642,67 @@ export default function App() {
     const timer = window.setInterval(() => {
       setElapsed((Date.now() - startedAtRef.current) / 1000);
     }, 250);
+    return () => window.clearInterval(timer);
+  }, [phase]);
+
+  // Watchdog: the running view must never wedge at 100% (v0.4.0 paste
+  // bug — copy done, row green, UI stuck on "Copying…"). If every row
+  // is terminal and progress is complete for a few seconds with no
+  // jobFinished, or a willAdvance finish promised a next job that
+  // never started, ask the backend for the real job state and
+  // transition to done with its last report.
+  useEffect(() => {
+    if (phase !== "running") return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const rowsNow = rowsRef.current;
+      const progressNow = progressRef.current;
+      const looksComplete =
+        rowsNow.length > 0 &&
+        rowsNow.every(
+          (r) =>
+            r.status === "done" ||
+            r.status === "skipped" ||
+            r.status === "failed" ||
+            r.status === "cancelled",
+        ) &&
+        progressNow.bytesDone >= progressNow.bytesTotal;
+      if (looksComplete) {
+        if (stuckSinceRef.current === null) stuckSinceRef.current = now;
+      } else {
+        stuckSinceRef.current = null;
+      }
+      const stuckTooLong =
+        stuckSinceRef.current !== null && now - stuckSinceRef.current > 3000;
+      const advanceOverdue =
+        willAdvanceSinceRef.current !== null &&
+        now - willAdvanceSinceRef.current > 5000;
+      if (!stuckTooLong && !advanceOverdue) return;
+      void getJobState()
+        .then((state) => {
+          if (phaseRef.current !== "running") return;
+          if (state.running) {
+            // Backend is genuinely busy (e.g. the next queued job did
+            // start); its events drive the UI. Recheck next cycle.
+            stuckSinceRef.current = Date.now();
+            return;
+          }
+          const last = state.lastFinished;
+          console.warn(
+            "MangCopy: recovering stuck running view from backend job state",
+            state,
+          );
+          if (last) setReport(last.report);
+          setConflict(null);
+          setPaused(false);
+          willAdvanceSinceRef.current = null;
+          stuckSinceRef.current = null;
+          setPhase("done");
+          phaseRef.current = "done";
+          setNotice("Job finished.");
+        })
+        .catch((e) => console.warn("MangCopy: job-state watchdog failed", e));
+    }, 1000);
     return () => window.clearInterval(timer);
   }, [phase]);
 
@@ -875,6 +1040,23 @@ export default function App() {
             <i className="bi bi-info-circle-fill" aria-hidden />
             <span>{notice}</span>
             <button className="banner-dismiss" title="Dismiss" onClick={() => setNotice(null)}>
+              <i className="bi bi-x-lg" aria-hidden />
+            </button>
+          </div>
+        )}
+
+        {updateState.status === "available" && !updateBannerDismissed && view !== "settings" && (
+          <div className="notice-banner" role="status">
+            <i className="bi bi-cloud-arrow-down-fill" aria-hidden />
+            <span>MangCopy {updateState.version} is available.</span>
+            <button className="btn btn-small" onClick={() => setView("settings")}>
+              View update
+            </button>
+            <button
+              className="banner-dismiss"
+              title="Dismiss"
+              onClick={() => setUpdateBannerDismissed(true)}
+            >
               <i className="bi bi-x-lg" aria-hidden />
             </button>
           </div>
@@ -1259,6 +1441,11 @@ export default function App() {
             shellStatus={shellStatus}
             shellBusy={shellBusy}
             onToggleShell={(enabled) => void toggleShellIntegration(enabled)}
+            appVersion={appVersion}
+            updateState={updateState}
+            onCheckUpdate={() => void runUpdateCheck(true)}
+            onDownloadUpdate={() => void runUpdateDownload()}
+            onInstallUpdate={() => void runUpdateInstall()}
           />
         )}
       </main>

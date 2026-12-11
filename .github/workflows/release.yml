@@ -1,0 +1,104 @@
+name: release
+
+# Signed OTA release: push a version tag (v0.5.0) and this builds the
+# Windows app with updater artifacts, generates latest.json, and
+# publishes a GitHub Release. The app polls
+#   https://github.com/anggialansori404/MangCopy/releases/latest/download/latest.json
+# Requires the TAURI_SIGNING_PRIVATE_KEY repository secret (the
+# updater private key; public half lives in src-tauri/tauri.conf.json).
+# TAURI_SIGNING_PRIVATE_KEY_PASSWORD is optional (empty for our key).
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Windows release (signed NSIS + updater)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - name: Install frontend dependencies
+        run: npm ci
+      # The shell DLL must exist before Tauri bundles it as a resource
+      # (src-tauri/tauri.windows.conf.json maps it next to the exe).
+      - name: Build shell extension DLL
+        shell: pwsh
+        run: |
+          cargo build -p mangcopy-shell --release
+          if (-not (Test-Path target/release/MangCopyShell.dll)) {
+            throw "MangCopyShell.dll was not produced in target/release"
+          }
+      - name: Build Tauri app with signed updater artifacts
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
+            throw "TAURI_SIGNING_PRIVATE_KEY secret is not set — add the updater private key in repo Settings > Secrets and variables > Actions."
+          }
+          npm run tauri -- build
+      - name: Collect release assets and generate latest.json
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $tag = if ($env:GITHUB_REF -like "refs/tags/*") { $env:GITHUB_REF_NAME } else { "v$version" }
+          if ($tag -ne "v$version") {
+            throw "Tag $tag does not match tauri.conf.json version $version — bump the version or retag."
+          }
+          "MANGCOPY_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "MANGCOPY_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          New-Item -ItemType Directory -Force release-assets | Out-Null
+          Copy-Item "target/release/bundle/nsis/MangCopy_${version}_x64-setup.exe" release-assets/
+          Copy-Item target/release/MangCopy.exe "release-assets/MangCopy-$version-x64.exe"
+          Copy-Item target/release/MangCopyShell.dll "release-assets/MangCopyShell-$version-x64.dll"
+
+          $updaterZip = Get-ChildItem "target/release/bundle/nsis/*.nsis.zip" | Select-Object -First 1
+          if (-not $updaterZip) { throw "Updater bundle (.nsis.zip) was not produced" }
+          $updaterSig = "$($updaterZip.FullName).sig"
+          if (-not (Test-Path $updaterSig)) { throw "Updater signature (.nsis.zip.sig) was not produced" }
+          Copy-Item $updaterZip.FullName release-assets/
+          Copy-Item $updaterSig release-assets/
+
+          $notes = git tag -l $tag --format='%(contents)' | Out-String
+          if (-not $notes.Trim()) { $notes = "MangCopy $tag" }
+          $notes.Trim() | Out-File -Encoding utf8 release-notes.md
+
+          $url = "https://github.com/${{ github.repository }}/releases/download/$tag/$($updaterZip.Name)"
+          node scripts/make-latest-json.mjs `
+            --version $version `
+            --notes $notes.Trim() `
+            --url $url `
+            --signature-file $updaterSig `
+            --out release-assets/latest.json
+          Get-ChildItem release-assets | ForEach-Object { $_.Name }
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $assets = Get-ChildItem release-assets | ForEach-Object { $_.FullName }
+          gh release view $env:MANGCOPY_TAG 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:MANGCOPY_TAG $assets --clobber
+          } else {
+            gh release create $env:MANGCOPY_TAG $assets `
+              --title "MangCopy $env:MANGCOPY_TAG" `
+              --notes-file release-notes.md
+          }

@@ -44,6 +44,10 @@ struct AppState {
     history: Mutex<Vec<HistoryEntry>>,
     storage_paths: Mutex<Option<StoragePaths>>,
     history_counter: AtomicU64,
+    /// Most recent finished job, kept so the frontend can recover the
+    /// done state if a `jobFinished` event is ever lost in transit
+    /// (the UI must never sit at 100% in the running view forever).
+    last_finished: Mutex<Option<LastFinishedDto>>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -72,6 +76,22 @@ struct OutcomeDto {
     bytes: u64,
     verified: Option<bool>,
     error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct LastFinishedDto {
+    job_id: u64,
+    report: ReportDto,
+}
+
+/// Backend job state for the frontend watchdog: whether a job is
+/// running, plus the last finished job's report for state recovery.
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct JobStateDto {
+    running: bool,
+    last_finished: Option<LastFinishedDto>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -383,19 +403,38 @@ fn emit_history(app: &AppHandle) {
     }
 }
 
+/// Predict whether finishing the current job will auto-start the next
+/// one. This runs on the event-forwarder thread immediately before the
+/// `jobFinished` event is emitted, so it must NEVER block: a wedged
+/// lock here would leave the UI stuck at 100% in the running view with
+/// the copy already done. Contended locks fall back to `false` (the
+/// frontend shows the done summary; the queue still advances through
+/// `finish_and_advance`, and the frontend watchdog recovers any
+/// mismatch).
 fn will_advance(app: &AppHandle) -> bool {
-    let settings = current_settings(app);
-    if !settings.queue_auto_advance {
+    let state = app.state::<AppState>();
+    let auto_advance = state
+        .settings
+        .try_lock()
+        .map(|settings| settings.queue_auto_advance)
+        .unwrap_or(false);
+    if !auto_advance {
         return false;
     }
-    let snapshot = queue_snapshot(app);
-    snapshot.queue_running
-        && !snapshot.queue_paused
-        && snapshot
-            .waiting
-            .first()
-            .map(|job| job.is_ready())
-            .unwrap_or(false)
+    state
+        .queue
+        .try_lock()
+        .map(|queue| {
+            let snapshot = queue.snapshot();
+            snapshot.queue_running
+                && !snapshot.queue_paused
+                && snapshot
+                    .waiting
+                    .first()
+                    .map(|job| job.is_ready())
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false)
 }
 
 fn history_entry(app: &AppHandle, job: &QueuedJob, report: &JobReport) -> Option<HistoryEntry> {
@@ -563,10 +602,20 @@ fn launch_queued_job(app: AppHandle, job: QueuedJob) {
             will_advance: false,
         };
         for event in &running.events {
-            if matches!(event, Event::JobFinished { .. }) {
+            if let Event::JobFinished { report } = &event {
                 context.will_advance = will_advance(&app);
+                // Record before emitting so the frontend watchdog can
+                // recover the done state even if this event is lost.
+                if let Ok(mut slot) = app.state::<AppState>().last_finished.lock() {
+                    *slot = Some(LastFinishedDto {
+                        job_id: job.id,
+                        report: report_dto(report),
+                    });
+                }
             }
-            let _ = app.emit("job-event", event_dto(event, &context));
+            if let Err(error) = app.emit("job-event", event_dto(event, &context)) {
+                eprintln!("MangCopy: could not emit job event: {error}");
+            }
         }
         let report = running.join().ok();
         if let Ok(mut slot) = app.state::<AppState>().control.lock() {
@@ -674,6 +723,27 @@ fn enqueue_launch_cmd(app: AppHandle, launch: LaunchJobDto) -> QueueSnapshot {
 #[tauri::command]
 fn get_queue(app: AppHandle) -> QueueSnapshot {
     queue_snapshot(&app)
+}
+
+/// Job state for the frontend watchdog. Non-blocking like
+/// [`will_advance`]: contended locks report "not running" plus the
+/// last finished report, which is exactly what state recovery needs.
+#[tauri::command]
+fn get_job_state(state: State<'_, AppState>) -> JobStateDto {
+    let running = state
+        .queue
+        .try_lock()
+        .map(|queue| queue.is_running())
+        .unwrap_or(false);
+    let last_finished = state
+        .last_finished
+        .try_lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    JobStateDto {
+        running,
+        last_finished,
+    }
 }
 
 #[tauri::command]
@@ -1008,9 +1078,14 @@ fn create_tray(app: &AppHandle, visible: bool) -> Result<(), Box<dyn std::error:
                 focus_main_window(tray.app_handle());
             }
         });
-    if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
-    }
+    // Explicit icon resource: relying on default_window_icon alone can
+    // yield an iconless tray entry on Windows (created but invisible),
+    // which combined with close-to-tray makes the app unreachable.
+    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))
+        .ok()
+        .or_else(|| app.default_window_icon().cloned())
+        .ok_or("no tray icon resource available")?;
+    builder = builder.icon(icon);
     let tray = builder.build(app)?;
     tray.set_visible(visible)?;
     Ok(())
@@ -1021,10 +1096,46 @@ fn create_tray(_app: &AppHandle, _visible: bool) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+/// Make sure a visible tray icon exists, creating it lazily if the
+/// startup attempt failed. Returns false when no tray icon could be
+/// created — callers must then NOT hide the window, so the app can
+/// never become unreachable. (On Windows 11 a successfully created
+/// icon may still sit in the taskbar overflow (^) area until the user
+/// pins it; that is an OS default, not a creation failure.)
+#[cfg(windows)]
+fn ensure_tray(app: &AppHandle) -> bool {
+    if let Some(tray) = app.tray_by_id("main") {
+        return tray.set_visible(true).is_ok();
+    }
+    match create_tray(app, true) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("MangCopy: could not create the tray icon: {error}");
+            let _ = app.emit(
+                "app-error",
+                format!(
+                    "Could not create the tray icon ({error}). \
+                     Close-to-tray is disabled for this session so the \
+                     window stays reachable."
+                ),
+            );
+            false
+        }
+    }
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)] // only called from cfg(windows) paths
+fn ensure_tray(_app: &AppHandle) -> bool {
+    false
+}
+
 #[cfg(windows)]
 fn update_tray_visibility(app: &AppHandle, visible: bool) {
-    if let Some(tray) = app.tray_by_id("main") {
-        let _ = tray.set_visible(visible);
+    if visible {
+        ensure_tray(app);
+    } else if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_visible(false);
     }
 }
 
@@ -1058,6 +1169,8 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         .setup(|app| {
             init_storage(app.handle());
@@ -1074,7 +1187,12 @@ pub fn run() {
                 #[cfg(windows)]
                 {
                     let app = window.app_handle();
-                    if current_settings(app).close_to_tray {
+                    // Hide only when a visible tray icon definitely
+                    // exists; otherwise fall through to a normal close
+                    // so the app can never become unreachable. A
+                    // relaunch while hidden restores via the
+                    // single-instance callback (focus_main_window).
+                    if current_settings(app).close_to_tray && ensure_tray(app) {
                         api.prevent_close();
                         let _ = window.hide();
                     }
@@ -1091,6 +1209,7 @@ pub fn run() {
             enqueue_job_cmd,
             enqueue_launch_cmd,
             get_queue,
+            get_job_state,
             start_queue_cmd,
             set_queue_paused_cmd,
             remove_queue_job_cmd,
@@ -1113,4 +1232,122 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running MangCopy");
+}
+
+#[cfg(test)]
+mod dto_tests {
+    use super::*;
+    use mangcopy_engine::FileOutcome;
+    use std::time::Duration;
+
+    fn context() -> EventContext {
+        EventContext {
+            job: QueuedJob {
+                id: 7,
+                request: Some(JobRequest {
+                    sources: vec!["C:\\src\\a.log".to_string()],
+                    destination_dir: "D:\\USSI".to_string(),
+                    operation: "copy".to_string(),
+                    conflict_policy: "ask".to_string(),
+                    verify_mode: "none".to_string(),
+                }),
+                launch: None,
+                origin: "launch".to_string(),
+                total_size: None,
+                enqueued_at_ms: 0,
+            },
+            planned_files: vec![PlannedFileDto {
+                source: "C:\\src\\a.log".to_string(),
+                destination: "D:\\USSI\\a.log".to_string(),
+                size: 152_000,
+            }],
+            will_advance: false,
+        }
+    }
+
+    fn json(event: Event) -> serde_json::Value {
+        serde_json::to_value(event_dto(event, &context())).expect("DTO must serialize")
+    }
+
+    /// The frontend switches on `type` and reads camelCase fields; a
+    /// shape drift here silently wedges the UI (e.g. stuck at 100% in
+    /// the running view). Pin every variant's tag and field names.
+    #[test]
+    fn job_event_dto_shapes_match_frontend() {
+        let started = json(Event::JobStarted {
+            total_files: 1,
+            total_bytes: 152_000,
+        });
+        assert_eq!(started["type"], "jobStarted");
+        assert_eq!(started["jobId"], 7);
+        assert_eq!(started["totalFiles"], 1);
+        assert_eq!(started["totalBytes"], 152_000);
+        assert_eq!(started["plannedFiles"][0]["destination"], "D:\\USSI\\a.log");
+        assert_eq!(started["job"]["request"]["conflictPolicy"], "ask");
+        assert_eq!(started["job"]["request"]["destinationDir"], "D:\\USSI");
+
+        let conflict = json(Event::Conflict {
+            source: "C:\\src\\a.log".into(),
+            destination: "D:\\USSI\\a.log".into(),
+            source_size: 152_000,
+            destination_size: 100,
+            source_modified: None,
+            destination_modified: None,
+        });
+        assert_eq!(conflict["type"], "conflict");
+        assert_eq!(conflict["sourceSize"], 152_000);
+        assert_eq!(conflict["destinationSize"], 100);
+        assert!(conflict["sourceModifiedMs"].is_null());
+        assert!(conflict["destinationModifiedMs"].is_null());
+
+        let progress = json(Event::Progress {
+            bytes_done: 152_000,
+            bytes_total: 152_000,
+            current_file: None,
+            file_bytes_done: 0,
+            file_bytes_total: 0,
+        });
+        assert_eq!(progress["type"], "progress");
+        assert_eq!(progress["bytesDone"], 152_000);
+        assert!(progress["currentFile"].is_null());
+
+        let done = json(Event::FileDone {
+            source: "C:\\src\\a.log".into(),
+            destination: "D:\\USSI\\a.log".into(),
+            bytes: 152_000,
+        });
+        assert_eq!(done["type"], "fileDone");
+        assert_eq!(done["bytes"], 152_000);
+
+        // The transition that wedged v0.4.0 at 100%: pin it exactly.
+        let finished = json(Event::JobFinished {
+            report: JobReport {
+                outcomes: vec![FileOutcome {
+                    source: "C:\\src\\a.log".into(),
+                    destination: Some("D:\\USSI\\a.log".into()),
+                    status: FileStatus::Copied,
+                    bytes: 152_000,
+                    verified: None,
+                    error: None,
+                }],
+                total_files: 1,
+                total_bytes: 152_000,
+                bytes_done: 152_000,
+                cancelled: false,
+                elapsed: Duration::from_millis(12),
+            },
+        });
+        assert_eq!(finished["type"], "jobFinished");
+        assert_eq!(finished["jobId"], 7);
+        assert_eq!(finished["willAdvance"], false);
+        assert_eq!(finished["report"]["totalFiles"], 1);
+        assert_eq!(finished["report"]["bytesDone"], 152_000);
+        assert_eq!(finished["report"]["cancelled"], false);
+        assert_eq!(finished["report"]["elapsedMs"], 12);
+        assert_eq!(finished["report"]["outcomes"][0]["status"], "copied");
+        assert_eq!(
+            finished["report"]["outcomes"][0]["destination"],
+            "D:\\USSI\\a.log"
+        );
+    }
 }

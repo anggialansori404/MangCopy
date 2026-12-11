@@ -26,6 +26,10 @@ pub struct Settings {
     pub queue_auto_advance: bool,
     pub completion_sound: bool,
     pub close_to_tray: bool,
+    /// Check GitHub Releases for a newer version on launch (banner
+    /// only; never downloads without the user asking).
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for Settings {
@@ -37,6 +41,7 @@ impl Default for Settings {
             queue_auto_advance: true,
             completion_sound: false,
             close_to_tray: false,
+            auto_check_updates: true,
         }
     }
 }
@@ -227,6 +232,7 @@ mod tests {
             queue_auto_advance: false,
             completion_sound: true,
             close_to_tray: true,
+            auto_check_updates: false,
         };
         save_settings(&path, &settings).expect("save settings");
         assert_eq!(load_settings(&path), settings);
