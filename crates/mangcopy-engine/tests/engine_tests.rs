@@ -5,9 +5,9 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant, SystemTime};
 
 use mangcopy_engine::{
-    hash_bytes_crc32, hash_bytes_sha256, hash_file, run_job_blocking, start_job, to_long_path,
-    verify_pair, ConflictDecision, ConflictPolicy, Event, FileStatus, JobReport, JobSpec,
-    Operation, VerifyMode,
+    hash_bytes_crc32, hash_bytes_sha256, hash_file, run_job_blocking, start_job,
+    start_job_with_control, to_long_path, verify_pair, ConflictDecision, ConflictPolicy, Event,
+    FileStatus, JobControl, JobReport, JobSpec, Operation, VerifyMode,
 };
 use tempfile::TempDir;
 
@@ -926,4 +926,111 @@ fn parallel_disabled_still_copies() {
     let report = run_job_blocking(job).unwrap();
     assert_eq!(report.count(FileStatus::Copied), 50);
     assert_eq!(report.bytes_done, 50 * 4096);
+}
+
+#[test]
+fn skip_current_file_while_paused_continues_job() {
+    let tmp = tempdir();
+    let big = tmp.path().join("big.bin");
+    write_pattern_file(&big, 32 * 1024 * 1024);
+    let small = tmp.path().join("small.txt");
+    write_file(&small, b"keep me");
+    let dest = tmp.path().join("out");
+    let mut job_spec = spec(vec![big.clone(), small.clone()], &dest);
+    job_spec.buffer_size = 64 * 1024;
+    let job = start_job(job_spec);
+    // Wait until the big file is in flight, pause, then skip it.
+    for event in &job.events {
+        if matches!(event, Event::FileStarted { ref source, .. } if *source == big) {
+            break;
+        }
+    }
+    job.control.pause();
+    job.control.skip_current_file(Some(big.clone()));
+    let report = job.join().unwrap();
+    assert!(!report.cancelled, "report: {report:?}");
+    let big_outcome = report.outcomes.iter().find(|o| o.source == big).unwrap();
+    assert_eq!(big_outcome.status, FileStatus::Skipped);
+    assert_eq!(big_outcome.error.as_deref(), Some("skipped by user"));
+    assert!(!dest.join("big.bin").exists(), "partial removed");
+    assert_eq!(fs::read(dest.join("small.txt")).unwrap(), b"keep me");
+}
+
+#[test]
+fn unattended_ask_conflict_auto_decides_without_dialog() {
+    let tmp = tempdir();
+    let src = tmp.path().join("a.txt");
+    write_file(&src, b"new");
+    let dest = tmp.path().join("out");
+    write_file(&dest.join("a.txt"), b"old");
+    let mut job_spec = spec(vec![src], &dest);
+    job_spec.conflict_policy = ConflictPolicy::Ask;
+    job_spec.unattended = true;
+    job_spec.unattended_decision = ConflictDecision::Skip;
+    let report = run_job_blocking(job_spec).unwrap();
+    assert_eq!(report.count(FileStatus::Skipped), 1);
+    assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"old");
+
+    // Overwrite decision replaces the destination.
+    let src2 = tmp.path().join("b.txt");
+    write_file(&src2, b"new2");
+    write_file(&dest.join("b.txt"), b"old2");
+    let mut job_spec = spec(vec![src2], &dest);
+    job_spec.conflict_policy = ConflictPolicy::Ask;
+    job_spec.unattended = true;
+    job_spec.unattended_decision = ConflictDecision::Overwrite;
+    let report = run_job_blocking(job_spec).unwrap();
+    assert_eq!(report.succeeded(), 1);
+    assert_eq!(fs::read(dest.join("b.txt")).unwrap(), b"new2");
+}
+
+#[test]
+fn verify_hashes_exposed_in_outcome_and_event() {
+    let tmp = tempdir();
+    let src = tmp.path().join("data.bin");
+    write_file(&src, b"hash me please");
+    let dest = tmp.path().join("out");
+    let mut job_spec = spec(vec![src.clone()], &dest);
+    job_spec.verify_mode = VerifyMode::Crc32;
+    let job = start_job(job_spec);
+    let mut event_hashes = None;
+    for event in &job.events {
+        if let Event::FileVerified {
+            ok,
+            source_hash,
+            destination_hash,
+            ..
+        } = event
+        {
+            assert!(ok);
+            event_hashes = Some((source_hash, destination_hash));
+        }
+    }
+    let report = job.join().unwrap();
+    let expected = hash_bytes_crc32(b"hash me please");
+    let outcome = &report.outcomes[0];
+    assert_eq!(outcome.verified, Some(true));
+    assert_eq!(outcome.source_hash.as_deref(), Some(expected.as_str()));
+    assert_eq!(outcome.destination_hash.as_deref(), Some(expected.as_str()));
+    let (src_hash, dst_hash) = event_hashes.expect("FileVerified event");
+    assert_eq!(src_hash.as_deref(), Some(expected.as_str()));
+    assert_eq!(dst_hash.as_deref(), Some(expected.as_str()));
+}
+
+#[test]
+fn verify_override_applies_to_remaining_files() {
+    let tmp = tempdir();
+    let src = tmp.path().join("data.bin");
+    write_file(&src, b"verify me later");
+    let dest = tmp.path().join("out");
+    // Spec says no verification; the progress-view checkbox override
+    // (preset here through the control handle) turns CRC32 on.
+    let job_spec = spec(vec![src], &dest);
+    assert_eq!(job_spec.verify_mode, VerifyMode::None);
+    let control = JobControl::new();
+    control.set_verify_mode(Some(VerifyMode::Crc32));
+    let job = start_job_with_control(job_spec, control);
+    let report = job.join().unwrap();
+    assert_eq!(report.outcomes[0].verified, Some(true));
+    assert!(report.outcomes[0].source_hash.is_some());
 }

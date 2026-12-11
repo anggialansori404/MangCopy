@@ -1,9 +1,13 @@
-import type {
-  ConflictPolicy,
-  Settings,
-  ShellIntegrationStatus,
-  ThemePreference,
-  VerifyMode,
+import { useState } from "react";
+import {
+  testCompletionSound,
+  testNotification,
+  type ConflictPolicy,
+  type OnFinishAction,
+  type Settings,
+  type ShellIntegrationStatus,
+  type ThemePreference,
+  type VerifyMode,
 } from "../lib/api";
 import type { UpdateUiState } from "../lib/updater";
 import { humanBytes } from "../lib/format";
@@ -60,6 +64,20 @@ export default function SettingsView({
   onInstallUpdate,
 }: Props) {
   const patch = (partial: Partial<Settings>) => onChange({ ...settings, ...partial });
+  const [testMessage, setTestMessage] = useState<string | null>(null);
+  const runTest = async (kind: "sound" | "notification") => {
+    try {
+      if (kind === "sound") {
+        await testCompletionSound();
+        setTestMessage("Completion sound played. If you heard nothing, check the Windows sound scheme / volume.");
+      } else {
+        await testNotification();
+        setTestMessage("Test notification sent. If no toast appeared, check Windows notification settings for MangCopy.");
+      }
+    } catch (e) {
+      setTestMessage(`Test failed: ${String(e)}`);
+    }
+  };
 
   return (
     <>
@@ -170,14 +188,56 @@ export default function SettingsView({
             <div className="settings-text">
               <div className="settings-label">Completion sound</div>
               <div className="settings-desc">
-                Play the Windows system beep when a job finishes. Windows only.
+                Play the Windows system beep when a job finishes successfully.
+                Windows only.
               </div>
             </div>
+            <button className="btn btn-small" onClick={() => void runTest("sound")}>
+              <i className="bi bi-volume-up" aria-hidden /> Test sound
+            </button>
             <Switch
               label="Completion sound"
               checked={settings.completionSound}
               onChange={(checked) => patch({ completionSound: checked })}
             />
+          </div>
+          <div className="settings-row">
+            <div className="settings-text">
+              <div className="settings-label">Completion notification</div>
+              <div className="settings-desc">
+                Show a Windows toast when the queue finishes — success summary, or
+                a distinct warning when files failed. Cancelled jobs stay silent.
+              </div>
+              {testMessage && <div className="settings-message">{testMessage}</div>}
+            </div>
+            <button className="btn btn-small" onClick={() => void runTest("notification")}>
+              <i className="bi bi-bell" aria-hidden /> Test notification
+            </button>
+            <Switch
+              label="Completion notification"
+              checked={settings.completionNotification}
+              onChange={(checked) => patch({ completionNotification: checked })}
+            />
+          </div>
+          <div className="settings-form-row">
+            <div className="settings-text">
+              <div className="settings-label">On finish</div>
+              <div className="settings-desc">
+                What to do when the queue empties. Sleep/shutdown only after a
+                fully successful finish, with a 10-second cancellable countdown.
+                Also selectable in the progress view toolbar.
+              </div>
+            </div>
+            <select
+              className="select settings-select"
+              value={settings.onFinishAction}
+              onChange={(e) => patch({ onFinishAction: e.target.value as OnFinishAction })}
+            >
+              <option value="keep">Keep app open</option>
+              <option value="close">Close MangCopy</option>
+              <option value="sleep">Sleep</option>
+              <option value="shutdown">Shutdown</option>
+            </select>
           </div>
           <div className="settings-row">
             <div className="settings-text">

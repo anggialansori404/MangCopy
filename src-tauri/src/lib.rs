@@ -12,6 +12,7 @@ mod dto;
 mod intercept_glue;
 mod job_runner;
 mod launch;
+mod notify;
 // Pure intercept decision logic is only called from the Windows hook
 // implementation (and unit tests); silence dead-code elsewhere.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -88,6 +89,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
         .setup(|app| {
+            notify::set_process_app_user_model_id();
             init_storage(app.handle());
             let settings = job_runner::current_settings(app.handle());
             let tray_visible = settings.close_to_tray || settings.intercept_ctrl_v;
@@ -171,6 +173,12 @@ pub fn run() {
             commands::pause_job,
             commands::resume_job,
             commands::cancel_job,
+            commands::skip_current_file_cmd,
+            commands::set_unattended_cmd,
+            commands::set_verify_enabled_cmd,
+            commands::test_completion_sound_cmd,
+            commands::test_notification_cmd,
+            commands::cancel_on_finish_cmd,
             commands::resolve_conflict,
             commands::plan_files_cmd,
             commands::stat_paths,

@@ -10,6 +10,9 @@
     "dialog:default",
     "opener:default",
     "updater:default",
-    "process:default"
+    "process:default",
+    "core:window:allow-set-size",
+    "core:window:allow-set-title",
+    "core:window:allow-inner-size"
   ]
 }

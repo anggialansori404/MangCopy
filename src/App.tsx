@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { exit } from "@tauri-apps/plugin-process";
 import { AppBanners } from "./components/AppBanners";
 import { MenuBar, type MenuDef, type View } from "./components/MenuBar";
@@ -16,10 +17,12 @@ import {
   type RowStatus,
 } from "./views/CopyView";
 import HistoryView from "./components/HistoryView";
+import ProgressView from "./components/ProgressView";
 import QueueView from "./components/QueueView";
 import SettingsView from "./components/SettingsView";
 import {
   cancelJob,
+  cancelOnFinish,
   clearHistory,
   clearQueue,
   enqueueJob,
@@ -33,16 +36,23 @@ import {
   onHistoryChanged,
   onJobEvent,
   onLaunchJobAvailable,
+  onOnFinishCancelled,
+  onOnFinishCountdown,
   onQueueChanged,
   onSettingsChanged,
   openAppDataFolder,
   openDestination,
   openProjectUrl,
+  pauseJob as pauseJobImported,
+  resumeJob as resumeJobImported,
   readClipboardFiles,
   removeHistoryEntry,
   removeQueueJob,
   resolveConflict,
   setQueuePaused,
+  setUnattended,
+  setVerifyEnabled,
+  skipCurrentFile,
   startJob,
   startQueue,
   statPaths,
@@ -56,6 +66,7 @@ import {
   type JobReport,
   type JobRequest,
   type LaunchJob,
+  type OnFinishAction,
   type Operation,
   type QueueSnapshot,
   type QueuedJob,
@@ -76,6 +87,8 @@ const DEFAULT_SETTINGS: Settings = {
   interceptCtrlV: false,
   startWithWindows: false,
   parallelSmallFiles: true,
+  completionNotification: true,
+  onFinishAction: "keep",
 };
 
 const EMPTY_QUEUE: QueueSnapshot = {
@@ -119,6 +132,14 @@ export default function App() {
   const [speed, setSpeed] = useState(0);
   const [elapsed, setElapsed] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
+  const [progressExpanded, setProgressExpanded] = useState(false);
+  const [unattended, setUnattendedState] = useState(false);
+  const [verifyEnabled, setVerifyEnabledState] = useState(false);
+  const [jobLog, setJobLog] = useState<string[]>([]);
+  const [onFinishCountdown, setOnFinishCountdown] = useState<{
+    action: OnFinishAction;
+    secondsLeft: number;
+  } | null>(null);
   const { shellStatus, shellBusy, refreshShellStatus, toggleShellIntegration } =
     useShellIntegration(setError, setNotice);
 
@@ -147,6 +168,11 @@ export default function App() {
   rowsRef.current = rows;
   const progressRef = useRef(progress);
   progressRef.current = progress;
+  const savedWindowSizeRef = useRef<{ width: number; height: number } | null>(null);
+  const appendLog = useCallback((line: string) => {
+    const stamp = new Date().toLocaleTimeString();
+    setJobLog((prev) => [...prev.slice(-499), `${stamp}  ${line}`]);
+  }, []);
 
   const {
     appVersion,
@@ -343,6 +369,13 @@ export default function App() {
       }),
       onAppError(setError),
       onAppNotice(setNotice),
+      onOnFinishCountdown((countdown) =>
+        setOnFinishCountdown({ action: countdown.action, secondsLeft: countdown.seconds }),
+      ),
+      onOnFinishCancelled(() => {
+        setOnFinishCountdown(null);
+        setNotice("On-finish action cancelled.");
+      }),
     ];
     return () => {
       for (const unlisten of unlisteners) void unlisten.then((fn) => fn());
@@ -389,8 +422,17 @@ export default function App() {
               size: file.size,
               status: "pending" as RowStatus,
               verified: null,
+              sourceHash: null,
+              destinationHash: null,
               note: null,
             })),
+          );
+          setProgressExpanded(false);
+          setUnattendedState(false);
+          setVerifyEnabledState(request ? request.verifyMode !== "none" : false);
+          setJobLog([]);
+          appendLog(
+            `Job started: ${event.totalFiles} file(s) to ${request?.destinationDir ?? ""}`,
           );
           setProgress({
             bytesDone: 0,
@@ -448,9 +490,11 @@ export default function App() {
           break;
         case "fileSkipped":
           updateRow(event.source, { status: "skipped", note: event.reason });
+          appendLog(`Skipped ${event.source}: ${event.reason}`);
           break;
         case "fileFailed":
           updateRow(event.source, { status: "failed", note: event.error });
+          appendLog(`Failed ${event.source}: ${event.error}`);
           break;
         case "verifying":
           updateRow(event.source, { status: "verifying" });
@@ -459,8 +503,11 @@ export default function App() {
           updateRow(event.source, {
             verified: event.ok,
             status: event.ok ? "done" : "failed",
-            note: event.ok ? null : "verification mismatch",
+            sourceHash: event.sourceHash,
+            destinationHash: event.destinationHash,
+            note: event.ok ? null : "Hashes mismatch — will retry",
           });
+          if (!event.ok) appendLog(`Hash mismatch: ${event.source}`);
           break;
         case "jobFinished": {
           // A finished event must ALWAYS transition state, even if the
@@ -504,6 +551,8 @@ export default function App() {
                     ? "done"
                     : outcome.status,
                 verified: outcome.verified,
+                sourceHash: outcome.sourceHash,
+                destinationHash: outcome.destinationHash,
                 note: outcome.error,
               };
             }
@@ -518,7 +567,7 @@ export default function App() {
           break;
       }
     },
-    [updateRow],
+    [updateRow, appendLog],
   );
 
   useEffect(() => {
@@ -736,6 +785,118 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   });
+
+  // Window title mirrors TeraCopy: "51.8% done (1.1 GB/s) — MangCopy".
+  const pctForTitle =
+    progress.bytesTotal > 0
+      ? Math.min(100, (progress.bytesDone / progress.bytesTotal) * 100)
+      : 0;
+  useEffect(() => {
+    const title =
+      phase === "running"
+        ? `${pctForTitle.toFixed(1)}% done (${paused ? "paused" : speed >= 1073741824 ? `${(speed / 1073741824).toFixed(1)} GB/s` : speed > 0 ? `${(speed / 1048576).toFixed(1)} MB/s` : "—"}) — MangCopy`
+        : "MangCopy";
+    void getCurrentWindow().setTitle(title).catch(() => {});
+  }, [phase, pctForTitle, speed, paused]);
+
+  // Expanded progress grows the window; collapsing or finishing
+  // restores the size the user had before.
+  useEffect(() => {
+    const win = getCurrentWindow();
+    if (phase === "running" && progressExpanded) {
+      void (async () => {
+        try {
+          const size = await win.innerSize();
+          const scale = await win.scaleFactor();
+          const logical = { width: size.width / scale, height: size.height / scale };
+          if (!savedWindowSizeRef.current) savedWindowSizeRef.current = logical;
+          await win.setSize(
+            new LogicalSize(Math.max(logical.width, 1000), Math.max(logical.height, 620)),
+          );
+        } catch {
+          /* window sizing is cosmetic */
+        }
+      })();
+    } else if (savedWindowSizeRef.current) {
+      const saved = savedWindowSizeRef.current;
+      savedWindowSizeRef.current = null;
+      void win.setSize(new LogicalSize(saved.width, saved.height)).catch(() => {});
+    }
+  }, [phase, progressExpanded]);
+
+  // On-finish countdown banner ticker.
+  useEffect(() => {
+    if (!onFinishCountdown) return;
+    const timer = window.setInterval(() => {
+      setOnFinishCountdown((prev) =>
+        prev && prev.secondsLeft > 1
+          ? { ...prev, secondsLeft: prev.secondsLeft - 1 }
+          : prev,
+      );
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [onFinishCountdown !== null]);
+
+  const toggleUnattended = useCallback(
+    (enabled: boolean) => {
+      setUnattendedState(enabled);
+      if (enabled) setConflict(null);
+      void setUnattended(enabled).catch((e) => setError(String(e)));
+      appendLog(`Unattended ${enabled ? "on" : "off"}`);
+    },
+    [appendLog],
+  );
+
+  const toggleVerify = useCallback(
+    (enabled: boolean) => {
+      setVerifyEnabledState(enabled);
+      if (enabled && verifyMode === "none") setVerifyMode("crc32");
+      void setVerifyEnabled(enabled, verifyMode === "none" ? "crc32" : verifyMode).catch(
+        (e) => setError(String(e)),
+      );
+      appendLog(`Verify ${enabled ? "on" : "off"} for remaining files`);
+    },
+    [appendLog, verifyMode],
+  );
+
+  const changeVerifyModeDuringJob = useCallback(
+    (mode: VerifyMode) => {
+      setVerifyMode(mode);
+      setVerifyEnabledState(mode !== "none");
+      void setVerifyEnabled(mode !== "none", mode).catch((e) => setError(String(e)));
+    },
+    [],
+  );
+
+  /** Toolbar + : pick files and queue them behind the running job. */
+  const addFilesToQueueDuringRun = useCallback(async () => {
+    const picked = await open({ multiple: true, directory: false });
+    const paths = Array.isArray(picked)
+      ? picked
+      : typeof picked === "string"
+        ? [picked]
+        : [];
+    if (paths.length === 0) return;
+    try {
+      const infos = await statPaths(paths);
+      const snapshot = await enqueueJob(
+        {
+          sources: paths,
+          destinationDir: destinationRef.current,
+          operation,
+          conflictPolicy,
+          verifyMode,
+        },
+        infos.reduce((sum, i) => sum + i.size, 0),
+        "setup",
+      );
+      queueRef.current = snapshot;
+      setQueue(snapshot);
+      setNotice("Files added to the queue.");
+    } catch (e) {
+      setError(String(e));
+    }
+  }, [operation, conflictPolicy, verifyMode]);
 
   const totalSourceSize = useMemo(
     () => sources.reduce((sum, s) => sum + s.size, 0),
@@ -1060,8 +1221,11 @@ export default function App() {
     },
   ];
 
+  const progressVisible = view === "copy" && phase === "running";
+
   return (
     <div className="app">
+      {!progressVisible && (
       <MenuBar
         menus={menus}
         view={view}
@@ -1070,8 +1234,27 @@ export default function App() {
         phase={phase}
         onOpenSettings={() => void refreshShellStatus()}
       />
+      )}
 
       <main className="app-main">
+        {onFinishCountdown && (
+          <div className="notice-banner on-finish-banner" role="alert">
+            <i className="bi bi-power" aria-hidden />
+            <span>
+              MangCopy will {onFinishCountdown.action} this PC in{" "}
+              {onFinishCountdown.secondsLeft}s — queue finished successfully.
+            </span>
+            <button
+              className="btn btn-small"
+              onClick={() => {
+                void cancelOnFinish();
+                setOnFinishCountdown(null);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        )}
         <AppBanners
           error={error}
           notice={notice}
@@ -1085,7 +1268,61 @@ export default function App() {
           phase={phase}
           handleStartQueue={handleStartQueue}
         />
-        {view === "copy" && <CopyView {...copyViewProps} />}
+        {progressVisible && (
+          <ProgressView
+            expanded={progressExpanded}
+            onToggleExpanded={() => setProgressExpanded((v) => !v)}
+            operation={operation}
+            destination={destination}
+            rows={rows}
+            progress={progress}
+            pct={pct}
+            speed={speed}
+            eta={eta}
+            elapsed={elapsed}
+            paused={paused}
+            conflictWaiting={conflict !== null}
+            unattended={unattended}
+            verifyEnabled={verifyEnabled}
+            verifyMode={verifyMode}
+            conflictPolicy={conflictPolicy}
+            parallelSmallFiles={settings.parallelSmallFiles}
+            onFinishAction={settings.onFinishAction}
+            queue={queue}
+            history={history}
+            jobLog={jobLog}
+            onPauseResume={() => {
+              if (paused) {
+                void resumeJobImported();
+                setPaused(false);
+              } else {
+                void pauseJobImported();
+                setPaused(true);
+              }
+            }}
+            onSkipFile={() => {
+              // Skip wakes pause/conflict waits in the engine; mirror
+              // that in local UI state.
+              setConflict(null);
+              setPaused(false);
+              void skipCurrentFile(progress.currentFile).catch((e) => setError(String(e)));
+            }}
+            onStop={() => void onCancel()}
+            onToggleUnattended={toggleUnattended}
+            onToggleVerify={toggleVerify}
+            onVerifyModeChange={changeVerifyModeDuringJob}
+            onOnFinishChange={(action) =>
+              void changeSettings({ ...settingsRef.current, onFinishAction: action })
+            }
+            onAddFiles={() => void addFilesToQueueDuringRun()}
+            onOpenView={(target) => {
+              setView(target);
+              if (target === "settings") void refreshShellStatus();
+            }}
+            onAbout={() => setAboutOpen(true)}
+          />
+        )}
+        {view === "copy" && !progressVisible && <CopyView {...copyViewProps} />}
 
         {view === "queue" && (
           <QueueView
@@ -1143,7 +1380,7 @@ export default function App() {
         )}
       </main>
 
-      {(view === "copy" || phase === "running") && (
+      {((view === "copy" && !progressVisible) || (phase === "running" && view !== "copy")) && (
       <footer className="app-footer">
         <CopyFooter {...copyViewProps} />
       </footer>

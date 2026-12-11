@@ -41,6 +41,8 @@ pub(crate) struct OutcomeDto {
     pub(crate) status: String,
     pub(crate) bytes: u64,
     pub(crate) verified: Option<bool>,
+    pub(crate) source_hash: Option<String>,
+    pub(crate) destination_hash: Option<String>,
     pub(crate) error: Option<String>,
 }
 
@@ -132,6 +134,8 @@ pub(crate) enum JobEventDto {
         destination: String,
         ok: bool,
         mode: String,
+        source_hash: Option<String>,
+        destination_hash: Option<String>,
     },
     JobFinished {
         job_id: u64,
@@ -190,6 +194,8 @@ pub(crate) fn report_dto(report: &JobReport) -> ReportDto {
                 status: status_string(o.status),
                 bytes: o.bytes,
                 verified: o.verified,
+                source_hash: o.source_hash.clone(),
+                destination_hash: o.destination_hash.clone(),
                 error: o.error.clone(),
             })
             .collect(),
@@ -287,11 +293,15 @@ pub(crate) fn event_dto(event: Event, context: &EventContext) -> JobEventDto {
             destination,
             ok,
             mode,
+            source_hash,
+            destination_hash,
         } => JobEventDto::FileVerified {
             source: path_string(&source),
             destination: path_string(&destination),
             ok,
             mode: mode_string(mode),
+            source_hash,
+            destination_hash,
         },
         Event::JobFinished { report } => JobEventDto::JobFinished {
             job_id: context.job.id,
@@ -396,6 +406,8 @@ mod dto_tests {
                     status: FileStatus::Copied,
                     bytes: 152_000,
                     verified: None,
+                    source_hash: None,
+                    destination_hash: None,
                     error: None,
                 }],
                 total_files: 1,

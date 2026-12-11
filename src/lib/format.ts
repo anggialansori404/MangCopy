@@ -53,3 +53,10 @@ export function parentDir(path: string): string {
   const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
   return idx > 0 ? trimmed.slice(0, idx) : trimmed;
 }
+
+/** Short hash display like TeraCopy's AE9D:90F6 (first 8 hex, grouped). */
+export function shortHash(hash: string | null): string {
+  if (!hash) return "";
+  const head = hash.slice(0, 8).toUpperCase();
+  return head.length === 8 ? `${head.slice(0, 4)}:${head.slice(4)}` : head;
+}

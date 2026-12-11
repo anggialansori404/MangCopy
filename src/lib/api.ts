@@ -25,6 +25,8 @@ export interface Outcome {
   status: "copied" | "moved" | "skipped" | "failed" | "cancelled";
   bytes: number;
   verified: boolean | null;
+  sourceHash: string | null;
+  destinationHash: string | null;
   error: string | null;
 }
 
@@ -74,6 +76,8 @@ export type JobEvent =
       destination: string;
       ok: boolean;
       mode: VerifyMode;
+      sourceHash: string | null;
+      destinationHash: string | null;
     }
   | { type: "jobFinished"; jobId: number; report: JobReport; willAdvance: boolean };
 
@@ -179,6 +183,53 @@ export function cancelJob(): Promise<void> {
   return invoke("cancel_job");
 }
 
+/** Skip the in-flight file; the job continues with the next one. */
+export function skipCurrentFile(source: string | null): Promise<void> {
+  return invoke("skip_current_file_cmd", { source });
+}
+
+/** Unattended mode: conflicts auto-decide, errors skip, never blocks. */
+export function setUnattended(enabled: boolean): Promise<void> {
+  return invoke("set_unattended_cmd", { enabled });
+}
+
+/** Verify checkbox: applies to files not yet verified. */
+export function setVerifyEnabled(
+  enabled: boolean,
+  mode: VerifyMode | null,
+): Promise<void> {
+  return invoke("set_verify_enabled_cmd", { enabled, mode });
+}
+
+export function testCompletionSound(): Promise<void> {
+  return invoke("test_completion_sound_cmd");
+}
+
+export function testNotification(): Promise<void> {
+  return invoke("test_notification_cmd");
+}
+
+export function cancelOnFinish(): Promise<void> {
+  return invoke("cancel_on_finish_cmd");
+}
+
+export type OnFinishAction = "keep" | "close" | "sleep" | "shutdown";
+
+export interface OnFinishCountdown {
+  action: OnFinishAction;
+  seconds: number;
+}
+
+export function onOnFinishCountdown(
+  handler: (countdown: OnFinishCountdown) => void,
+): Promise<UnlistenFn> {
+  return listen<OnFinishCountdown>("on-finish-countdown", (e) => handler(e.payload));
+}
+
+export function onOnFinishCancelled(handler: () => void): Promise<UnlistenFn> {
+  return listen("on-finish-cancelled", () => handler());
+}
+
 export function resolveConflict(
   decision: ConflictDecision,
   applyToAll: boolean,
@@ -258,6 +309,8 @@ export interface Settings {
   interceptCtrlV: boolean;
   startWithWindows: boolean;
   parallelSmallFiles: boolean;
+  completionNotification: boolean;
+  onFinishAction: OnFinishAction;
 }
 
 export function getSettings(): Promise<Settings> {

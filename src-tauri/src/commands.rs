@@ -7,7 +7,7 @@ use crate::launch::LaunchJobDto;
 use crate::queue::{JobRequest, QueueSnapshot, SubmitOutcome};
 use crate::shell_integration::ShellIntegrationStatus;
 use crate::storage::{HistoryEntry, Settings};
-use mangcopy_engine::{plan_files, ConflictDecision, JobControl};
+use mangcopy_engine::{plan_files, ConflictDecision, JobControl, VerifyMode};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
@@ -206,6 +206,64 @@ pub(crate) fn resume_job(state: State<'_, AppState>) {
 #[tauri::command]
 pub(crate) fn cancel_job(state: State<'_, AppState>) {
     with_control(&state, |c| c.cancel());
+}
+
+/// Progress view "Skip file": skip the in-flight file (partial
+/// removed, counted skipped), job continues with the next file.
+#[tauri::command]
+pub(crate) fn skip_current_file_cmd(state: State<'_, AppState>, source: Option<String>) {
+    with_control(&state, |c| c.skip_current_file(source.map(PathBuf::from)));
+}
+
+/// Progress view "Unattended" checkbox: conflicts auto-decide with
+/// the configured default and errors skip; never blocks on a dialog.
+#[tauri::command]
+pub(crate) fn set_unattended_cmd(state: State<'_, AppState>, enabled: bool) {
+    with_control(&state, |c| c.set_unattended(enabled));
+}
+
+/// Progress view "Verify" checkbox: applies to files not yet
+/// verified. `mode` is the mode to enable (`crc32`/`sha256`).
+#[tauri::command]
+pub(crate) fn set_verify_enabled_cmd(
+    state: State<'_, AppState>,
+    enabled: bool,
+    mode: Option<String>,
+) {
+    let verify_mode = if enabled {
+        match mode.as_deref() {
+            Some("sha256") => VerifyMode::Sha256,
+            _ => VerifyMode::Crc32,
+        }
+    } else {
+        VerifyMode::None
+    };
+    with_control(&state, |c| c.set_verify_mode(Some(verify_mode)));
+}
+
+/// Settings "Test sound": play the completion sound immediately,
+/// regardless of the toggle, so the user can hear what will play.
+#[tauri::command]
+pub(crate) fn test_completion_sound_cmd() {
+    completion_beep();
+}
+
+/// Settings "Test notification": fire a test toast so the user can
+/// confirm Windows shows MangCopy notifications.
+#[tauri::command]
+pub(crate) fn test_notification_cmd() -> Result<(), String> {
+    crate::notify::show_toast(
+        "MangCopy test notification",
+        "Copy finished alerts are working.",
+    )
+}
+
+/// Cancel a pending on-finish sleep/shutdown countdown.
+#[tauri::command]
+pub(crate) fn cancel_on_finish_cmd(state: State<'_, AppState>) {
+    state
+        .on_finish_cancelled
+        .store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[tauri::command]

@@ -28,6 +28,8 @@ pub(crate) fn run_job(spec: JobSpec, control: JobControl, tx: Sender<Event>) -> 
                 status: FileStatus::Failed,
                 bytes: 0,
                 verified: None,
+                source_hash: None,
+                destination_hash: None,
                 error: Some(format!(
                     "cannot create destination directory {}: {e}",
                     spec.destination_dir.display()

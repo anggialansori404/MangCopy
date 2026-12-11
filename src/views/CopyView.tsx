@@ -30,6 +30,8 @@ export interface FileRow {
   size: number;
   status: RowStatus;
   verified: boolean | null;
+  sourceHash: string | null;
+  destinationHash: string | null;
   note: string | null;
 }
 

@@ -1,7 +1,7 @@
 //! Shared application state managed by Tauri.
 
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Mutex;
 
 use crate::launch::LaunchJobDto;
@@ -36,4 +36,9 @@ pub(crate) struct AppState {
     /// job finishes successfully the clipboard is cleared, matching
     /// Explorer; on cancel/failure it is left untouched.
     pub(crate) pending_cut_clear: Mutex<Vec<Vec<String>>>,
+    /// On-finish sleep/shutdown countdown cancellation. The
+    /// generation guards against a stale countdown thread acting
+    /// after a newer one was scheduled or cancelled.
+    pub(crate) on_finish_cancelled: AtomicBool,
+    pub(crate) on_finish_generation: AtomicU64,
 }

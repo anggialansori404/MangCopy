@@ -8,13 +8,14 @@ use crate::launch::LaunchJobDto;
 use crate::queue::{JobRequest, QueueSnapshot, QueuedJob, StartNext};
 use crate::storage::{HistoryEntry, HistoryFailure, Settings};
 use mangcopy_engine::{
-    plan_files, start_job, ConflictPolicy, Event, FileStatus, JobReport, JobSpec, Operation,
-    VerifyMode,
+    plan_files, start_job, ConflictDecision, ConflictPolicy, Event, FileStatus, JobReport, JobSpec,
+    Operation, VerifyMode,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::dto::*;
 use crate::intercept_glue::maybe_clear_cut_clipboard;
+use crate::notify;
 use crate::state::AppState;
 use crate::storage;
 
@@ -241,7 +242,11 @@ pub(crate) fn handle_start_next(app: &AppHandle, outcome: StartNext) {
     }
 }
 
-pub(crate) fn finish_and_advance(app: &AppHandle) {
+/// Finish the running job and auto-advance. Returns true when the
+/// queue is fully idle afterwards (nothing running or waiting) —
+/// the only state in which completion side effects that assume
+/// "all work done" (toast summary, on-finish action) may run.
+pub(crate) fn finish_and_advance(app: &AppHandle) -> bool {
     let auto_advance = current_settings(app).queue_auto_advance;
     let outcome = app
         .state::<AppState>()
@@ -250,6 +255,200 @@ pub(crate) fn finish_and_advance(app: &AppHandle) {
         .map(|mut queue| queue.finish_running(auto_advance))
         .unwrap_or(StartNext::None);
     handle_start_next(app, outcome);
+    let snapshot = queue_snapshot(app);
+    snapshot.running.is_none() && snapshot.waiting.is_empty()
+}
+
+/// On-finish action chosen in the progress view / settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnFinishAction {
+    Keep,
+    Close,
+    Sleep,
+    Shutdown,
+}
+
+impl OnFinishAction {
+    pub(crate) fn parse(value: &str) -> Self {
+        match value {
+            "close" => Self::Close,
+            "sleep" => Self::Sleep,
+            "shutdown" => Self::Shutdown,
+            _ => Self::Keep,
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Close => "close",
+            Self::Sleep => "sleep",
+            Self::Shutdown => "shutdown",
+        }
+    }
+}
+
+/// Pure on-finish decision: sleep/shutdown only after a successful
+/// queue drain; close also after failure/cancel; keep never acts.
+/// Nothing runs while jobs remain queued or running.
+pub(crate) fn on_finish_decision(
+    action: OnFinishAction,
+    queue_idle: bool,
+    cancelled: bool,
+    failed: usize,
+) -> Option<OnFinishAction> {
+    if !queue_idle {
+        return None;
+    }
+    match action {
+        OnFinishAction::Keep => None,
+        OnFinishAction::Close => Some(action),
+        OnFinishAction::Sleep | OnFinishAction::Shutdown => {
+            if !cancelled && failed == 0 {
+                Some(action)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else if value >= 100.0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else if value >= 10.0 {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{value:.2} {}", UNITS[unit])
+    }
+}
+
+/// Toast + sound for a finished job whose queue has drained.
+/// Sound only on success; failure gets a distinct toast, cancel none.
+fn notify_job_finished(app: &AppHandle, job: &QueuedJob, report: &JobReport) {
+    let settings = current_settings(app);
+    let failed = report.count(FileStatus::Failed);
+    let succeeded = !report.cancelled && failed == 0;
+    if succeeded && settings.completion_sound {
+        completion_beep();
+    }
+    if !settings.completion_notification || report.cancelled {
+        return;
+    }
+    let destination = job
+        .request
+        .as_ref()
+        .map(|r| r.destination_dir.as_str())
+        .unwrap_or("");
+    let operation = job
+        .request
+        .as_ref()
+        .map(|r| r.operation.as_str())
+        .unwrap_or("copy");
+    let (title, body) = if succeeded {
+        (
+            "MangCopy".to_string(),
+            format!(
+                "{} finished — {} item{}, {} to {}",
+                if operation == "move" { "Move" } else { "Copy" },
+                report.succeeded(),
+                if report.succeeded() == 1 { "" } else { "s" },
+                format_bytes(report.bytes_done),
+                destination
+            ),
+        )
+    } else {
+        (
+            "MangCopy — finished with problems".to_string(),
+            format!(
+                "{} copied, {} failed, {} skipped — see MangCopy for details",
+                report.succeeded(),
+                failed,
+                report.count(FileStatus::Skipped)
+            ),
+        )
+    };
+    if let Err(error) = notify::show_toast(&title, &body) {
+        eprintln!("MangCopy: could not show completion notification: {error}");
+    }
+}
+
+/// Execute the on-finish action. Close exits after a short delay
+/// (rechecking the queue is still idle); sleep/shutdown run a
+/// 10-second cancellable countdown announced to the frontend.
+fn run_on_finish(app: &AppHandle, action: OnFinishAction) {
+    let state = app.state::<AppState>();
+    let generation = state.on_finish_generation.fetch_add(1, Ordering::Relaxed) + 1;
+    state.on_finish_cancelled.store(false, Ordering::Relaxed);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let cancelled = |app: &AppHandle| {
+            let state = app.state::<AppState>();
+            state.on_finish_cancelled.load(Ordering::Relaxed)
+                || state.on_finish_generation.load(Ordering::Relaxed) != generation
+        };
+        match action {
+            OnFinishAction::Keep => {}
+            OnFinishAction::Close => {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                let snapshot = queue_snapshot(&app);
+                if !cancelled(&app) && snapshot.running.is_none() && snapshot.waiting.is_empty() {
+                    app.exit(0);
+                }
+            }
+            OnFinishAction::Sleep | OnFinishAction::Shutdown => {
+                let _ = app.emit(
+                    "on-finish-countdown",
+                    serde_json::json!({ "action": action.as_str(), "seconds": 10 }),
+                );
+                for _ in 0..40 {
+                    if cancelled(&app) {
+                        let _ = app.emit("on-finish-cancelled", ());
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                if cancelled(&app) {
+                    let _ = app.emit("on-finish-cancelled", ());
+                    return;
+                }
+                #[cfg(windows)]
+                {
+                    let result = match action {
+                        OnFinishAction::Sleep => std::process::Command::new("rundll32.exe")
+                            .args(["powrprof.dll,SetSuspendState", "0,1,0"])
+                            .spawn(),
+                        _ => std::process::Command::new("shutdown.exe")
+                            .args(["/s", "/t", "0"])
+                            .spawn(),
+                    };
+                    if let Err(error) = result {
+                        eprintln!("MangCopy: on-finish {} failed: {error}", action.as_str());
+                        let _ = app.emit(
+                            "app-error",
+                            format!("On-finish {} failed: {error}", action.as_str()),
+                        );
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    eprintln!(
+                        "MangCopy: on-finish {} is Windows-only; skipped",
+                        action.as_str()
+                    );
+                }
+            }
+        }
+    });
 }
 
 /// Start one ready queued job on the engine and forward its events.
@@ -267,7 +466,15 @@ pub(crate) fn launch_queued_job(app: AppHandle, job: QueuedJob) {
             return;
         }
     };
-    spec.parallel_small_files = current_settings(&app).parallel_small_files;
+    let settings = current_settings(&app);
+    spec.parallel_small_files = settings.parallel_small_files;
+    // Unattended auto-decide uses the configured default conflict
+    // policy; an "ask" default falls back to the safe Skip.
+    spec.unattended_decision = match settings.default_conflict_policy.as_str() {
+        "overwrite" => ConflictDecision::Overwrite,
+        "rename" => ConflictDecision::Rename,
+        _ => ConflictDecision::Skip,
+    };
     let planned_files = plan_files(&spec.sources, &spec.destination_dir)
         .into_iter()
         .map(|file| PlannedFileDto {
@@ -312,10 +519,63 @@ pub(crate) fn launch_queued_job(app: AppHandle, job: QueuedJob) {
         if let Some(report) = report.as_ref() {
             record_history(&app, &job, report);
             maybe_clear_cut_clipboard(&app, &job, report);
-            if !report.cancelled && current_settings(&app).completion_sound {
-                completion_beep();
+        }
+        let queue_idle = finish_and_advance(&app);
+        if let Some(report) = report.as_ref() {
+            if queue_idle {
+                notify_job_finished(&app, &job, report);
+                let action = OnFinishAction::parse(&current_settings(&app).on_finish_action);
+                if let Some(action) = on_finish_decision(
+                    action,
+                    queue_idle,
+                    report.cancelled,
+                    report.count(FileStatus::Failed),
+                ) {
+                    run_on_finish(&app, action);
+                }
             }
         }
-        finish_and_advance(&app);
     });
+}
+
+#[cfg(test)]
+mod on_finish_tests {
+    use super::*;
+
+    #[test]
+    fn on_finish_decision_rules() {
+        // Keep never acts.
+        assert_eq!(
+            on_finish_decision(OnFinishAction::Keep, true, false, 0),
+            None
+        );
+        // Nothing while the queue still has work.
+        assert_eq!(
+            on_finish_decision(OnFinishAction::Shutdown, false, false, 0),
+            None
+        );
+        assert_eq!(
+            on_finish_decision(OnFinishAction::Close, false, false, 0),
+            None
+        );
+        // Sleep/shutdown only on a clean successful drain.
+        assert_eq!(
+            on_finish_decision(OnFinishAction::Sleep, true, false, 0),
+            Some(OnFinishAction::Sleep)
+        );
+        assert_eq!(
+            on_finish_decision(OnFinishAction::Shutdown, true, false, 2),
+            None
+        );
+        assert_eq!(
+            on_finish_decision(OnFinishAction::Shutdown, true, true, 0),
+            None
+        );
+        // Close also after failure/cancel.
+        assert_eq!(
+            on_finish_decision(OnFinishAction::Close, true, true, 3),
+            Some(OnFinishAction::Close)
+        );
+        assert_eq!(OnFinishAction::parse("bogus"), OnFinishAction::Keep);
+    }
 }

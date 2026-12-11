@@ -40,6 +40,13 @@ pub struct Settings {
     /// Default on; pre-existing settings files get it enabled.
     #[serde(default = "default_true")]
     pub parallel_small_files: bool,
+    /// Windows toast notification when a job finishes.
+    #[serde(default = "default_true")]
+    pub completion_notification: bool,
+    /// Progress-view "On finish" action: `"keep"`, `"close"`,
+    /// `"sleep"`, or `"shutdown"`. Sleep/shutdown only run after a
+    /// successful queue drain, with a cancellable countdown.
+    pub on_finish_action: String,
 }
 
 impl Default for Settings {
@@ -55,6 +62,8 @@ impl Default for Settings {
             intercept_ctrl_v: false,
             start_with_windows: false,
             parallel_small_files: true,
+            completion_notification: true,
+            on_finish_action: "keep".to_string(),
         }
     }
 }
@@ -78,6 +87,12 @@ impl Settings {
         }
         if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
             self.theme = "system".to_string();
+        }
+        if !matches!(
+            self.on_finish_action.as_str(),
+            "keep" | "close" | "sleep" | "shutdown"
+        ) {
+            self.on_finish_action = "keep".to_string();
         }
         self
     }
@@ -249,6 +264,8 @@ mod tests {
             intercept_ctrl_v: true,
             start_with_windows: true,
             parallel_small_files: false,
+            completion_notification: false,
+            on_finish_action: "sleep".to_string(),
         };
         save_settings(&path, &settings).expect("save settings");
         assert_eq!(load_settings(&path), settings);
@@ -268,6 +285,8 @@ mod tests {
         assert!(!loaded.start_with_windows);
         // Parallel small-file copy defaults on for old settings files.
         assert!(loaded.parallel_small_files);
+        assert!(loaded.completion_notification);
+        assert_eq!(loaded.on_finish_action, "keep");
         let _ = fs::remove_dir_all(dir);
     }
 

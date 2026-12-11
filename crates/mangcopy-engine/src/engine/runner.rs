@@ -27,11 +27,11 @@ use std::sync::mpsc::Sender;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::hash::hash_file_controlled;
+use crate::hash::{hash_file_controlled, HashOutcome};
 use crate::paths::{fs_path, same_file};
 use crate::{
-    ConflictPolicy, Event, FileOutcome, FileStatus, JobControl, JobReport, JobSpec, Operation,
-    VerifyMode, SMALL_FILE_THRESHOLD,
+    ConflictPolicy, ConflictWait, Event, FileOutcome, FileStatus, JobControl, JobReport, JobSpec,
+    Operation, VerifyMode, WaitOutcome, SMALL_FILE_THRESHOLD,
 };
 
 use super::plan::{Plan, WorkItem};
@@ -117,6 +117,13 @@ impl Shared {
             .unwrap_or(self.spec.conflict_policy)
     }
 
+    /// Effective verify mode: progress-view override wins over spec.
+    fn verify_mode(&self) -> VerifyMode {
+        self.control
+            .verify_override()
+            .unwrap_or(self.spec.verify_mode)
+    }
+
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed) || self.control.is_cancelled()
     }
@@ -189,6 +196,8 @@ impl Runner {
                             status: FileStatus::Failed,
                             bytes: 0,
                             verified: None,
+                            source_hash: None,
+                            destination_hash: None,
                             error: Some(error),
                         });
                     }
@@ -204,6 +213,8 @@ impl Runner {
                         status: FileStatus::Failed,
                         bytes: 0,
                         verified: None,
+                        source_hash: None,
+                        destination_hash: None,
                         error: Some(error),
                     });
                 }
@@ -218,6 +229,8 @@ impl Runner {
                         status: FileStatus::Skipped,
                         bytes: 0,
                         verified: None,
+                        source_hash: None,
+                        destination_hash: None,
                         error: Some(reason),
                     });
                 }
@@ -275,6 +288,8 @@ fn cancelled_item_outcome(shared: &Shared, item: WorkItem) -> Option<FileOutcome
             status: FileStatus::Cancelled,
             bytes: size,
             verified: None,
+            source_hash: None,
+            destination_hash: None,
             error: Some("cancelled".to_string()),
         }),
         WorkItem::Failed { source, error } => {
@@ -288,6 +303,8 @@ fn cancelled_item_outcome(shared: &Shared, item: WorkItem) -> Option<FileOutcome
                 status: FileStatus::Failed,
                 bytes: 0,
                 verified: None,
+                source_hash: None,
+                destination_hash: None,
                 error: Some(error),
             })
         }
@@ -297,6 +314,8 @@ fn cancelled_item_outcome(shared: &Shared, item: WorkItem) -> Option<FileOutcome
             status: FileStatus::Skipped,
             bytes: 0,
             verified: None,
+            source_hash: None,
+            destination_hash: None,
             error: Some(reason),
         }),
         // CreateDir has no outcome in the report (dirs are not files).
@@ -383,6 +402,8 @@ fn run_batch_item(shared: &Shared, item: BatchItem, buffer: &mut [u8]) -> FileOu
             status: FileStatus::Cancelled,
             bytes: item.size,
             verified: None,
+            source_hash: None,
+            destination_hash: None,
             error: Some("cancelled".to_string()),
         };
     }
@@ -415,6 +436,8 @@ fn skipped_outcome(
         status: FileStatus::Skipped,
         bytes: size,
         verified: None,
+        source_hash: None,
+        destination_hash: None,
         error: Some(reason.to_string()),
     }
 }
@@ -437,6 +460,8 @@ fn failed_outcome(
         status: FileStatus::Failed,
         bytes,
         verified,
+        source_hash: None,
+        destination_hash: None,
         error: Some(error),
     }
 }
@@ -448,6 +473,8 @@ fn cancelled_outcome(source: PathBuf, destination: PathBuf, bytes: u64, note: &s
         status: FileStatus::Cancelled,
         bytes,
         verified: None,
+        source_hash: None,
+        destination_hash: None,
         error: Some(note.to_string()),
     }
 }
@@ -496,6 +523,7 @@ fn process_file(
     size: u64,
     buffer: &mut [u8],
 ) -> FileOutcome {
+    let skip_gen = shared.control.skip_generation();
     let _ = shared.tx.send(Event::FileStarted {
         source: source.clone(),
         destination: destination.clone(),
@@ -516,15 +544,23 @@ fn process_file(
             );
         }
         let policy = match shared.policy() {
-            ConflictPolicy::Ask => match ask_conflict(shared, &source, &dest, size) {
-                Some(policy) => policy,
-                None => {
+            // Unattended: never block on a dialog; auto-decide with
+            // the configured default decision.
+            ConflictPolicy::Ask if shared.control.is_unattended() => {
+                ConflictPolicy::from(shared.spec.unattended_decision)
+            }
+            ConflictPolicy::Ask => match ask_conflict(shared, &source, &dest, size, skip_gen) {
+                AskOutcome::Policy(policy) => policy,
+                AskOutcome::Cancelled => {
                     return cancelled_outcome(
                         source,
                         dest,
                         0,
                         "cancelled while waiting for conflict decision",
                     );
+                }
+                AskOutcome::Skipped => {
+                    return skipped_outcome(shared, source, dest, size, "skipped by user");
                 }
             },
             other => other,
@@ -588,11 +624,21 @@ fn process_file(
     // destination on Windows behaves the same) falls back to
     // copy + delete below, and the final outcome reflects that path.
     if shared.spec.operation == Operation::Move && !shared.spec.force_move_copy {
-        let pre_hash = if shared.spec.verify_mode != VerifyMode::None {
-            match hash_file_controlled(&source, shared.spec.verify_mode, Some(&shared.control)) {
-                Ok(Some(hash)) => Some(hash),
-                Ok(None) => {
+        let verify_mode = shared.verify_mode();
+        let pre_hash = if verify_mode != VerifyMode::None {
+            match hash_file_controlled(
+                &source,
+                verify_mode,
+                Some(&shared.control),
+                Some(&source),
+                skip_gen,
+            ) {
+                Ok(HashOutcome::Hash(hash)) => Some(hash),
+                Ok(HashOutcome::Cancelled) => {
                     return cancelled_outcome(source, dest, 0, "cancelled");
+                }
+                Ok(HashOutcome::Skipped) => {
+                    return skipped_outcome(shared, source, dest, size, "skipped by user");
                 }
                 Err(e) => {
                     return failed_outcome(shared, source, Some(dest), 0, None, e.to_string());
@@ -602,33 +648,45 @@ fn process_file(
             None
         };
         if fs::rename(fs_path(&source), fs_path(&dest)).is_ok() {
-            return finish_rename(shared, source, dest, size, pre_hash);
+            return finish_rename(shared, source, dest, size, pre_hash, skip_gen);
         }
     }
 
-    copy_file(shared, source, dest, size, buffer)
+    copy_file(shared, source, dest, size, buffer, skip_gen)
+}
+
+enum AskOutcome {
+    Policy(ConflictPolicy),
+    Cancelled,
+    Skipped,
 }
 
 /// Emit [`Event::Conflict`] and block for the caller's decision,
 /// serialized across workers so only one dialog is ever pending.
-/// Returns the concrete policy to apply, or `None` if the job was
-/// cancelled while waiting. An "apply to all" answer updates the
-/// shared effective policy so later conflicts do not ask again.
+/// Also ends on cancel, skip-current-file, or unattended being
+/// switched on. An "apply to all" answer updates the shared
+/// effective policy so later conflicts do not ask again.
 fn ask_conflict(
     shared: &Shared,
     source: &Path,
     dest: &Path,
     source_size: u64,
-) -> Option<ConflictPolicy> {
-    let _guard = shared.conflict_lock.lock().ok()?;
+    skip_gen: u64,
+) -> AskOutcome {
+    let Ok(_guard) = shared.conflict_lock.lock() else {
+        return AskOutcome::Cancelled;
+    };
     // Another worker's "apply to all" may have resolved the policy
     // while this file waited for the dialog lock.
     match shared.policy() {
         ConflictPolicy::Ask => {}
-        concrete => return Some(concrete),
+        concrete => return AskOutcome::Policy(concrete),
+    }
+    if shared.control.is_unattended() {
+        return AskOutcome::Policy(ConflictPolicy::from(shared.spec.unattended_decision));
     }
     if shared.is_cancelled() {
-        return None;
+        return AskOutcome::Cancelled;
     }
     let dest_md = fs::metadata(fs_path(dest)).ok();
     let source_modified = fs::metadata(fs_path(source))
@@ -643,14 +701,22 @@ fn ask_conflict(
         source_modified,
         destination_modified: dest_md.and_then(|md| md.modified().ok()),
     });
-    let (decision, apply_to_all) = shared.control.wait_conflict()?;
+    let (decision, apply_to_all) =
+        match shared
+            .control
+            .wait_conflict(source, skip_gen, shared.spec.unattended_decision)
+        {
+            ConflictWait::Decision(decision, apply_to_all) => (decision, apply_to_all),
+            ConflictWait::Cancelled => return AskOutcome::Cancelled,
+            ConflictWait::Skipped => return AskOutcome::Skipped,
+        };
     let policy = ConflictPolicy::from(decision);
     if apply_to_all {
         if let Ok(mut effective) = shared.effective_policy.lock() {
             *effective = policy;
         }
     }
-    Some(policy)
+    AskOutcome::Policy(policy)
 }
 
 fn finish_rename(
@@ -659,29 +725,41 @@ fn finish_rename(
     dest: PathBuf,
     size: u64,
     pre_hash: Option<String>,
+    skip_gen: u64,
 ) -> FileOutcome {
     shared.bytes_done.fetch_add(size, Ordering::Relaxed);
     shared.maybe_progress(&source, size, size);
 
     let mut verified = None;
-    if shared.spec.verify_mode != VerifyMode::None {
+    let mut destination_hash = None;
+    let verify_mode = shared.verify_mode();
+    if verify_mode != VerifyMode::None && pre_hash.is_some() {
         let _ = shared.tx.send(Event::Verifying {
             source: source.clone(),
             destination: dest.clone(),
-            mode: shared.spec.verify_mode,
+            mode: verify_mode,
         });
-        match hash_file_controlled(&dest, shared.spec.verify_mode, Some(&shared.control)) {
-            Ok(Some(dest_hash)) => {
+        match hash_file_controlled(
+            &dest,
+            verify_mode,
+            Some(&shared.control),
+            Some(&source),
+            skip_gen,
+        ) {
+            Ok(HashOutcome::Hash(dest_hash)) => {
                 let ok = pre_hash.as_deref() == Some(dest_hash.as_str());
                 let _ = shared.tx.send(Event::FileVerified {
                     source: source.clone(),
                     destination: dest.clone(),
                     ok,
-                    mode: shared.spec.verify_mode,
+                    mode: verify_mode,
+                    source_hash: pre_hash.clone(),
+                    destination_hash: Some(dest_hash.clone()),
                 });
                 verified = Some(ok);
+                destination_hash = Some(dest_hash);
                 if !ok {
-                    return failed_outcome(
+                    let mut outcome = failed_outcome(
                         shared,
                         source,
                         Some(dest),
@@ -689,10 +767,13 @@ fn finish_rename(
                         verified,
                         "verification mismatch after move".to_string(),
                     );
+                    outcome.source_hash = pre_hash;
+                    outcome.destination_hash = destination_hash;
+                    return outcome;
                 }
             }
-            Ok(None) => {
-                // Cancelled while hashing; the move itself completed.
+            Ok(HashOutcome::Cancelled) | Ok(HashOutcome::Skipped) => {
+                // Interrupted while hashing; the move itself completed.
                 verified = None;
             }
             Err(e) => {
@@ -712,6 +793,8 @@ fn finish_rename(
         status: FileStatus::Moved,
         bytes: size,
         verified,
+        source_hash: pre_hash,
+        destination_hash,
         error: None,
     }
 }
@@ -722,6 +805,7 @@ fn copy_file(
     dest: PathBuf,
     size: u64,
     buffer: &mut [u8],
+    skip_gen: u64,
 ) -> FileOutcome {
     let mut src = match File::open(fs_path(&source)) {
         Ok(f) => f,
@@ -752,13 +836,28 @@ fn copy_file(
 
     let mut file_done: u64 = 0;
     loop {
-        if shared.control.wait_while_paused() {
-            drop(dst);
-            drop(src);
-            // Partial copies are removed on cancel so a truncated
-            // file never masquerades as a finished one.
-            let _ = fs::remove_file(fs_path(&dest));
-            return cancelled_outcome(source, dest, file_done, "cancelled");
+        match shared
+            .control
+            .wait_while_paused_for(Some(&source), skip_gen)
+        {
+            WaitOutcome::Continue => {}
+            WaitOutcome::Cancelled => {
+                drop(dst);
+                drop(src);
+                // Partial copies are removed on cancel so a truncated
+                // file never masquerades as a finished one.
+                let _ = fs::remove_file(fs_path(&dest));
+                return cancelled_outcome(source, dest, file_done, "cancelled");
+            }
+            WaitOutcome::Skipped => {
+                drop(dst);
+                drop(src);
+                let _ = fs::remove_file(fs_path(&dest));
+                // Undo this file's partial progress; skipped_outcome
+                // counts the whole file as processed.
+                shared.bytes_done.fetch_sub(file_done, Ordering::Relaxed);
+                return skipped_outcome(shared, source, dest, size, "skipped by user");
+            }
         }
         let read = match src.read(buffer) {
             Ok(0) => break,
@@ -828,71 +927,83 @@ fn copy_file(
     }
     shared.maybe_progress(&source, file_done, size);
 
+    // Skip requested after the copy finished but before verify/move
+    // finalizes: remove the destination, keep the source.
+    if shared.control.is_skip_requested(&source, skip_gen) {
+        let _ = fs::remove_file(fs_path(&dest));
+        shared.bytes_done.fetch_sub(file_done, Ordering::Relaxed);
+        return skipped_outcome(shared, source, dest, size, "skipped by user");
+    }
+
     // Post-copy verification: hash both sides and compare. Runs in the
-    // worker, so verify hashing parallelizes with the copies.
+    // worker, so verify hashing parallelizes with the copies. The
+    // effective mode honours the progress-view Verify checkbox.
     let mut verified = None;
-    if shared.spec.verify_mode != VerifyMode::None {
+    let mut source_hash = None;
+    let mut destination_hash = None;
+    let verify_mode = shared.verify_mode();
+    if verify_mode != VerifyMode::None {
         let _ = shared.tx.send(Event::Verifying {
             source: source.clone(),
             destination: dest.clone(),
-            mode: shared.spec.verify_mode,
+            mode: verify_mode,
         });
-        let src_hash =
-            match hash_file_controlled(&source, shared.spec.verify_mode, Some(&shared.control)) {
-                Ok(Some(hash)) => hash,
-                Ok(None) => {
-                    return cancelled_outcome(
-                        source,
-                        dest,
-                        file_done,
-                        "cancelled during verification",
-                    );
-                }
-                Err(e) => {
-                    return failed_outcome(
-                        shared,
-                        source,
-                        Some(dest),
-                        file_done,
-                        None,
-                        e.to_string(),
-                    );
-                }
-            };
-        let dest_hash =
-            match hash_file_controlled(&dest, shared.spec.verify_mode, Some(&shared.control)) {
-                Ok(Some(hash)) => hash,
-                Ok(None) => {
-                    return cancelled_outcome(
-                        source,
-                        dest,
-                        file_done,
-                        "cancelled during verification",
-                    );
-                }
-                Err(e) => {
-                    return failed_outcome(
-                        shared,
-                        source,
-                        Some(dest),
-                        file_done,
-                        None,
-                        e.to_string(),
-                    );
-                }
-            };
+        let src_hash = match hash_file_controlled(
+            &source,
+            verify_mode,
+            Some(&shared.control),
+            Some(&source),
+            skip_gen,
+        ) {
+            Ok(HashOutcome::Hash(hash)) => hash,
+            Ok(HashOutcome::Cancelled) => {
+                return cancelled_outcome(source, dest, file_done, "cancelled during verification");
+            }
+            Ok(HashOutcome::Skipped) => {
+                let _ = fs::remove_file(fs_path(&dest));
+                shared.bytes_done.fetch_sub(file_done, Ordering::Relaxed);
+                return skipped_outcome(shared, source, dest, size, "skipped by user");
+            }
+            Err(e) => {
+                return failed_outcome(shared, source, Some(dest), file_done, None, e.to_string());
+            }
+        };
+        let dest_hash = match hash_file_controlled(
+            &dest,
+            verify_mode,
+            Some(&shared.control),
+            Some(&source),
+            skip_gen,
+        ) {
+            Ok(HashOutcome::Hash(hash)) => hash,
+            Ok(HashOutcome::Cancelled) => {
+                return cancelled_outcome(source, dest, file_done, "cancelled during verification");
+            }
+            Ok(HashOutcome::Skipped) => {
+                let _ = fs::remove_file(fs_path(&dest));
+                shared.bytes_done.fetch_sub(file_done, Ordering::Relaxed);
+                return skipped_outcome(shared, source, dest, size, "skipped by user");
+            }
+            Err(e) => {
+                return failed_outcome(shared, source, Some(dest), file_done, None, e.to_string());
+            }
+        };
         let ok = src_hash == dest_hash;
         let _ = shared.tx.send(Event::FileVerified {
             source: source.clone(),
             destination: dest.clone(),
             ok,
-            mode: shared.spec.verify_mode,
+            mode: verify_mode,
+            source_hash: Some(src_hash.clone()),
+            destination_hash: Some(dest_hash.clone()),
         });
         verified = Some(ok);
+        source_hash = Some(src_hash);
+        destination_hash = Some(dest_hash);
         if !ok {
             // Destination is kept for inspection; for a move the
             // source is NOT deleted.
-            return failed_outcome(
+            let mut outcome = failed_outcome(
                 shared,
                 source,
                 Some(dest),
@@ -900,6 +1011,9 @@ fn copy_file(
                 verified,
                 "verification mismatch: destination hash differs from source".to_string(),
             );
+            outcome.source_hash = source_hash;
+            outcome.destination_hash = destination_hash;
+            return outcome;
         }
     }
 
@@ -930,6 +1044,8 @@ fn copy_file(
         },
         bytes: file_done,
         verified,
+        source_hash,
+        destination_hash,
         error: None,
     }
 }

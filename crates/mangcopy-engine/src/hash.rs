@@ -5,7 +5,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use crate::paths::fs_path;
-use crate::{EngineError, JobControl, VerifyMode};
+use crate::{EngineError, JobControl, VerifyMode, WaitOutcome};
 
 const HASH_BUFFER_SIZE: usize = 1024 * 1024;
 
@@ -66,28 +66,41 @@ pub fn hash_file(path: &Path, mode: VerifyMode) -> Result<String, EngineError> {
             "hash_file requires VerifyMode::Crc32 or VerifyMode::Sha256".to_string(),
         ));
     }
-    match hash_file_controlled(path, mode, None)? {
-        Some(hash) => Ok(hash),
-        None => Err(EngineError::InvalidSpec(
+    match hash_file_controlled(path, mode, None, None, u64::MAX)? {
+        HashOutcome::Hash(hash) => Ok(hash),
+        _ => Err(EngineError::InvalidSpec(
             "hashing was cancelled".to_string(),
         )),
     }
 }
 
-/// Like [`hash_file`], but honours pause/cancel between chunks.
-/// Returns `Ok(None)` when cancelled.
+/// Result of a controlled hash pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HashOutcome {
+    Hash(String),
+    Cancelled,
+    Skipped,
+}
+
+/// Like [`hash_file`], but honours pause/cancel/skip between chunks.
+/// `skip_source` is the job file this hash belongs to (source path),
+/// so a skip-current-file request interrupts verification too.
 pub(crate) fn hash_file_controlled(
     path: &Path,
     mode: VerifyMode,
     control: Option<&JobControl>,
-) -> Result<Option<String>, EngineError> {
+    skip_source: Option<&Path>,
+    since_generation: u64,
+) -> Result<HashOutcome, EngineError> {
     let mut file = File::open(fs_path(path)).map_err(|e| EngineError::io(path.to_path_buf(), e))?;
     let mut hasher = Hasher::new(mode);
     let mut buffer = vec![0u8; HASH_BUFFER_SIZE];
     loop {
         if let Some(control) = control {
-            if control.wait_while_paused() {
-                return Ok(None);
+            match control.wait_while_paused_for(skip_source, since_generation) {
+                WaitOutcome::Continue => {}
+                WaitOutcome::Cancelled => return Ok(HashOutcome::Cancelled),
+                WaitOutcome::Skipped => return Ok(HashOutcome::Skipped),
             }
         }
         let read = file
@@ -98,7 +111,7 @@ pub(crate) fn hash_file_controlled(
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(Some(hasher.finalize_hex()))
+    Ok(HashOutcome::Hash(hasher.finalize_hex()))
 }
 
 /// Verify-only mode: hash-compare a source file against an existing copy

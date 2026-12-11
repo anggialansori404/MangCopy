@@ -107,6 +107,14 @@ pub struct JobSpec {
     /// Worker count for the small-file pool; 0 = auto
     /// (min(8, available parallelism), at least 2).
     pub parallel_workers: usize,
+    /// Start in unattended mode: `Ask` conflicts auto-decide with
+    /// `unattended_decision` and errors skip, so the job never blocks
+    /// waiting for the user. Can be toggled mid-job through
+    /// [`JobControl::set_unattended`].
+    pub unattended: bool,
+    /// Conflict decision used while unattended (the configured
+    /// default; `Skip` is the safe fallback for an `Ask` default).
+    pub unattended_decision: ConflictDecision,
 }
 
 impl JobSpec {
@@ -121,6 +129,8 @@ impl JobSpec {
             force_move_copy: false,
             parallel_small_files: true,
             parallel_workers: 0,
+            unattended: false,
+            unattended_decision: ConflictDecision::Skip,
         }
     }
 }
@@ -143,6 +153,10 @@ pub struct FileOutcome {
     pub status: FileStatus,
     pub bytes: u64,
     pub verified: Option<bool>,
+    /// Hex hash of the source file when verification ran.
+    pub source_hash: Option<String>,
+    /// Hex hash of the destination file when verification ran.
+    pub destination_hash: Option<String>,
     pub error: Option<String>,
 }
 
@@ -237,6 +251,9 @@ pub enum Event {
         destination: PathBuf,
         ok: bool,
         mode: VerifyMode,
+        /// Hex hashes compared for this file (short-display in UI).
+        source_hash: Option<String>,
+        destination_hash: Option<String>,
     },
     JobFinished {
         report: JobReport,
@@ -250,6 +267,32 @@ struct ControlState {
     /// Answer to the currently pending [`Event::Conflict`], if any:
     /// (decision, apply_to_all).
     conflict_answer: Option<(ConflictDecision, bool)>,
+    /// Skip-current-file request: (target source or `None` for any
+    /// in-flight file, generation). A file only honours requests
+    /// issued after it started (generation greater than its snapshot),
+    /// so a stale click can never skip a later file.
+    skip_request: Option<(Option<PathBuf>, u64)>,
+    skip_counter: u64,
+    unattended: bool,
+    /// Mid-job verify-mode override (progress-view Verify checkbox);
+    /// applies to files not yet verified.
+    verify_override: Option<VerifyMode>,
+}
+
+/// Outcome of a pause/conflict wait that can also end by skip request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitOutcome {
+    Continue,
+    Cancelled,
+    Skipped,
+}
+
+/// Outcome of waiting for a conflict decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConflictWait {
+    Decision(ConflictDecision, bool),
+    Cancelled,
+    Skipped,
 }
 
 struct ControlInner {
@@ -308,6 +351,70 @@ impl JobControl {
         self.inner.condvar.notify_all();
     }
 
+    /// Skip the file currently copying (partial destination removed,
+    /// counted as skipped, job continues). `source` targets one file;
+    /// `None` skips whatever is in flight. Wakes paused/conflict waits.
+    pub fn skip_current_file(&self, source: Option<PathBuf>) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.skip_counter += 1;
+            let generation = state.skip_counter;
+            state.skip_request = Some((source, generation));
+            state.paused = false;
+        }
+        self.inner.condvar.notify_all();
+    }
+
+    pub(crate) fn skip_generation(&self) -> u64 {
+        self.inner.state.lock().map(|s| s.skip_counter).unwrap_or(0)
+    }
+
+    pub(crate) fn is_skip_requested(
+        &self,
+        source: &std::path::Path,
+        since_generation: u64,
+    ) -> bool {
+        self.inner
+            .state
+            .lock()
+            .map(|state| match &state.skip_request {
+                Some((target, generation)) => {
+                    *generation > since_generation
+                        && target.as_deref().map(|t| t == source).unwrap_or(true)
+                }
+                None => false,
+            })
+            .unwrap_or(false)
+    }
+
+    /// Toggle unattended mode mid-job. Enabling it while a conflict
+    /// dialog is pending auto-decides that conflict too.
+    pub fn set_unattended(&self, unattended: bool) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.unattended = unattended;
+        }
+        self.inner.condvar.notify_all();
+    }
+
+    pub fn is_unattended(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .map(|s| s.unattended)
+            .unwrap_or(false)
+    }
+
+    /// Override the verify mode for files not yet verified
+    /// (`None` restores the job spec's mode).
+    pub fn set_verify_mode(&self, mode: Option<VerifyMode>) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.verify_override = mode;
+        }
+    }
+
+    pub(crate) fn verify_override(&self) -> Option<VerifyMode> {
+        self.inner.state.lock().ok().and_then(|s| s.verify_override)
+    }
+
     pub fn is_paused(&self) -> bool {
         self.inner.state.lock().map(|s| s.paused).unwrap_or(false)
     }
@@ -316,19 +423,36 @@ impl JobControl {
         self.inner.state.lock().map(|s| s.cancelled).unwrap_or(true)
     }
 
-    /// Block while paused. Returns `true` when the job was cancelled.
-    pub(crate) fn wait_while_paused(&self) -> bool {
+    /// Block while paused for one file; also ends on cancel or on a
+    /// skip request for `source` issued after `since_generation`.
+    pub(crate) fn wait_while_paused_for(
+        &self,
+        source: Option<&std::path::Path>,
+        since_generation: u64,
+    ) -> WaitOutcome {
         let mut state = match self.inner.state.lock() {
             Ok(s) => s,
-            Err(_) => return true,
+            Err(_) => return WaitOutcome::Cancelled,
         };
-        while state.paused && !state.cancelled {
+        loop {
+            if state.cancelled {
+                return WaitOutcome::Cancelled;
+            }
+            if let (Some(source), Some((target, generation))) = (source, &state.skip_request) {
+                if *generation > since_generation
+                    && target.as_deref().map(|t| t == source).unwrap_or(true)
+                {
+                    return WaitOutcome::Skipped;
+                }
+            }
+            if !state.paused {
+                return WaitOutcome::Continue;
+            }
             state = match self.inner.condvar.wait(state) {
                 Ok(s) => s,
-                Err(_) => return true,
+                Err(_) => return WaitOutcome::Cancelled,
             };
         }
-        state.cancelled
     }
 
     /// Clear any stale conflict answer. The worker calls this right
@@ -340,22 +464,44 @@ impl JobControl {
         }
     }
 
-    /// Block until the caller answers the pending conflict. Returns the
-    /// (decision, apply_to_all) pair, or `None` when the job was
-    /// cancelled while waiting. Independent of the paused flag: resolving
-    /// a conflict while paused works, and the copy loop then honours the
-    /// pause as usual — the two waits share a condvar but re-check their
-    /// own conditions, so neither can deadlock the other.
-    pub(crate) fn wait_conflict(&self) -> Option<(ConflictDecision, bool)> {
-        let mut state = self.inner.state.lock().ok()?;
+    /// Block until the caller answers the pending conflict. Also ends
+    /// on cancel, on a skip request for `source`, or when unattended
+    /// mode is switched on (auto-decides with `unattended_decision`).
+    /// Independent of the paused flag: resolving a conflict while
+    /// paused works, and the copy loop then honours the pause as
+    /// usual — the two waits share a condvar but re-check their own
+    /// conditions, so neither can deadlock the other.
+    pub(crate) fn wait_conflict(
+        &self,
+        source: &std::path::Path,
+        since_generation: u64,
+        unattended_decision: ConflictDecision,
+    ) -> ConflictWait {
+        let mut state = match self.inner.state.lock() {
+            Ok(s) => s,
+            Err(_) => return ConflictWait::Cancelled,
+        };
         loop {
             if state.cancelled {
-                return None;
+                return ConflictWait::Cancelled;
+            }
+            if let Some((target, generation)) = &state.skip_request {
+                if *generation > since_generation
+                    && target.as_deref().map(|t| t == source).unwrap_or(true)
+                {
+                    return ConflictWait::Skipped;
+                }
+            }
+            if state.unattended {
+                return ConflictWait::Decision(unattended_decision, false);
             }
             if let Some(answer) = state.conflict_answer.take() {
-                return Some(answer);
+                return ConflictWait::Decision(answer.0, answer.1);
             }
-            state = self.inner.condvar.wait(state).ok()?;
+            state = match self.inner.condvar.wait(state) {
+                Ok(s) => s,
+                Err(_) => return ConflictWait::Cancelled,
+            };
         }
     }
 }
@@ -388,7 +534,15 @@ impl RunningJob {
 /// Start a job on a worker thread. Events arrive on `RunningJob::events`;
 /// the last one is always [`Event::JobFinished`].
 pub fn start_job(spec: JobSpec) -> RunningJob {
-    let control = JobControl::new();
+    start_job_with_control(spec, JobControl::new())
+}
+
+/// Like [`start_job`] with a caller-provided control handle, so
+/// unattended/verify overrides can be preset before the job starts.
+pub fn start_job_with_control(spec: JobSpec, control: JobControl) -> RunningJob {
+    if spec.unattended {
+        control.set_unattended(true);
+    }
     let (tx, rx) = mpsc::channel();
     let worker_control = control.clone();
     let handle = std::thread::spawn(move || engine::run_job(spec, worker_control, tx));
