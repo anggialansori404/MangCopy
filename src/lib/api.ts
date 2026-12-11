@@ -123,3 +123,40 @@ export function onJobEvent(
 ): Promise<UnlistenFn> {
   return listen<JobEvent>("job-event", (e) => handler(e.payload));
 }
+
+/** A job preloaded from the command line / Explorer context menu. */
+export interface LaunchJob {
+  sources: string[];
+  destinationDir: string | null;
+  operation: Operation | null;
+  paste: boolean;
+  error: string | null;
+}
+
+export interface ShellIntegrationStatus {
+  supported: boolean;
+  enabled: boolean;
+  dllPath: string | null;
+  message: string | null;
+}
+
+/** Pop the oldest queued launch request from the backend, if any. */
+export function takeNextLaunch(): Promise<LaunchJob | null> {
+  return invoke("take_next_launch");
+}
+
+export function onLaunchJobAvailable(
+  handler: () => void,
+): Promise<UnlistenFn> {
+  return listen("launch-job-available", () => handler());
+}
+
+export function shellIntegrationStatus(): Promise<ShellIntegrationStatus> {
+  return invoke("shell_integration_status");
+}
+
+export function setShellIntegration(
+  enabled: boolean,
+): Promise<ShellIntegrationStatus> {
+  return invoke("set_shell_integration", { enabled });
+}

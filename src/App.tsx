@@ -5,19 +5,25 @@ import ConflictDialog from "./components/ConflictDialog";
 import {
   cancelJob,
   onJobEvent,
+  onLaunchJobAvailable,
   openDestination,
   pauseJob,
   planFiles,
   resolveConflict,
   resumeJob,
+  setShellIntegration,
+  shellIntegrationStatus,
   startJob,
   statPaths,
+  takeNextLaunch,
   type ConflictDecision,
   type ConflictEvent,
   type ConflictPolicy,
   type JobEvent,
   type JobReport,
+  type LaunchJob,
   type Operation,
+  type ShellIntegrationStatus,
   type SourceInfo,
   type VerifyMode,
 } from "./lib/api";
@@ -89,9 +95,18 @@ export default function App() {
   const [dragOver, setDragOver] = useState(false);
   const [speed, setSpeed] = useState(0);
   const [elapsed, setElapsed] = useState(0);
+  const [pendingJob, setPendingJob] = useState<LaunchJob | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [shellStatus, setShellStatus] = useState<ShellIntegrationStatus | null>(null);
+  const [shellBusy, setShellBusy] = useState(false);
 
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
+  const pendingRef = useRef<LaunchJob | null>(null);
+  pendingRef.current = pendingJob;
+  const drainingRef = useRef(false);
+  const drainAgainRef = useRef(false);
   const samplesRef = useRef<{ t: number; bytes: number }[]>([]);
   const speedRef = useRef(0);
   const startedAtRef = useRef(0);
@@ -115,6 +130,105 @@ export default function App() {
       return next;
     });
   }, []);
+
+  const loadLaunch = useCallback(async (job: LaunchJob, noticeText?: string) => {
+    setRows([]);
+    setReport(null);
+    setConflict(null);
+    setPaused(false);
+    if (job.operation) setOperation(job.operation);
+    if (job.destinationDir) setDestination(job.destinationDir);
+    setError(job.error);
+    setNotice(
+      noticeText ??
+        (job.sources.length > 0 || job.destinationDir
+          ? "Job loaded from Explorer — review it and press Start."
+          : null),
+    );
+    setPhase("setup");
+    phaseRef.current = "setup";
+    // Clear immediately so Start can never fire with the previous
+    // job's sources while the new ones are being stat'ed.
+    setSources([]);
+    if (job.sources.length > 0) {
+      try {
+        setSources(await statPaths(job.sources));
+      } catch (e) {
+        setError(String(e));
+      }
+    }
+  }, []);
+
+  const drainLaunchQueue = useCallback(async () => {
+    if (drainingRef.current) {
+      drainAgainRef.current = true;
+      return;
+    }
+    if (pendingRef.current) return;
+    drainingRef.current = true;
+    try {
+      const job = await takeNextLaunch();
+      if (!job) return;
+      if (phaseRef.current === "running") {
+        pendingRef.current = job;
+        setPendingJob(job);
+        return;
+      }
+      await loadLaunch(job);
+      // One more may already be queued behind it; hold it as the
+      // visible pending job instead of dropping it.
+      const next = await takeNextLaunch();
+      if (next) {
+        pendingRef.current = next;
+        setPendingJob(next);
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      drainingRef.current = false;
+      if (drainAgainRef.current) {
+        drainAgainRef.current = false;
+        void drainLaunchQueue();
+      }
+    }
+  }, [loadLaunch]);
+
+  useEffect(() => {
+    void drainLaunchQueue();
+    const unlisten = onLaunchJobAvailable(() => void drainLaunchQueue());
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, [drainLaunchQueue]);
+
+  const refreshShellStatus = useCallback(async () => {
+    try {
+      setShellStatus(await shellIntegrationStatus());
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshShellStatus();
+  }, [refreshShellStatus]);
+
+  const toggleShellIntegration = async (enabled: boolean) => {
+    setShellBusy(true);
+    try {
+      setShellStatus(await setShellIntegration(enabled));
+      setNotice(
+        enabled
+          ? "Explorer context menu registered for your user account."
+          : "Explorer context menu registration removed.",
+      );
+    } catch (e) {
+      setError(String(e));
+      void refreshShellStatus();
+    } finally {
+      setShellBusy(false);
+    }
+  };
 
   const handleEvent = useCallback(
     (event: JobEvent) => {
@@ -178,6 +292,22 @@ export default function App() {
           setConflict(null);
           setPaused(false);
           setPhase("done");
+          phaseRef.current = "done";
+          if (pendingRef.current) {
+            const next = pendingRef.current;
+            pendingRef.current = null;
+            setPendingJob(null);
+            const copied = event.report.outcomes.filter(
+              (o) => o.status === "copied" || o.status === "moved",
+            ).length;
+            const failed = event.report.outcomes.filter(
+              (o) => o.status === "failed",
+            ).length;
+            void loadLaunch(
+              next,
+              `Previous job finished (${copied} done, ${failed} failed) — next job loaded. Press Start when ready.`,
+            ).then(() => drainLaunchQueue());
+          }
           // Finalize rows from the authoritative report (covers cancelled
           // and never-started files the event stream may not have touched).
           setRows((prev) => {
@@ -209,7 +339,7 @@ export default function App() {
         }
       }
     },
-    [updateRow],
+    [updateRow, loadLaunch, drainLaunchQueue],
   );
 
   useEffect(() => {
@@ -363,20 +493,103 @@ export default function App() {
           MangCopy
           <span className="wordmark-sub">fast, verified file copying</span>
         </div>
-        <button
-          className="icon-btn"
-          title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-          onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-        >
-          <i className={theme === "dark" ? "bi bi-sun" : "bi bi-moon-stars"} aria-hidden />
-        </button>
+        <div className="header-actions">
+          <button
+            className={`icon-btn${settingsOpen ? " active" : ""}`}
+            title="Settings"
+            aria-expanded={settingsOpen}
+            onClick={() => {
+              setSettingsOpen((open) => !open);
+              void refreshShellStatus();
+            }}
+          >
+            <i className="bi bi-gear" aria-hidden />
+          </button>
+          <button
+            className="icon-btn"
+            title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+          >
+            <i className={theme === "dark" ? "bi bi-sun" : "bi bi-moon-stars"} aria-hidden />
+          </button>
+        </div>
       </header>
+
+      {settingsOpen && (
+        <section className="settings-popover" aria-label="Settings">
+          <div className="settings-title">Settings</div>
+          <div className="settings-row">
+            <div className="settings-text">
+              <div className="settings-label">Explorer context menu</div>
+              <div className="settings-desc">
+                Adds “Copy/Move with MangCopy…” to files and folders and
+                “Paste with MangCopy” to folder backgrounds. Registered
+                for your user account only; no administrator rights needed.
+              </div>
+              <div className="settings-desc">
+                On Windows 11 the entries appear under “Show more options”.
+              </div>
+              {shellStatus?.message && (
+                <div className="settings-message">{shellStatus.message}</div>
+              )}
+              {shellStatus?.dllPath && (
+                <div className="settings-path" title={shellStatus.dllPath}>
+                  {shellStatus.dllPath}
+                </div>
+              )}
+            </div>
+            <label className="switch" title="Explorer context menu">
+              <input
+                type="checkbox"
+                checked={shellStatus?.enabled ?? false}
+                disabled={!shellStatus?.supported || shellBusy}
+                onChange={(e) => void toggleShellIntegration(e.target.checked)}
+              />
+              <span className="switch-track" aria-hidden>
+                <span className="switch-knob" />
+              </span>
+            </label>
+          </div>
+        </section>
+      )}
 
       <main className="app-main">
         {error && (
           <div className="error-banner" role="alert">
             <i className="bi bi-exclamation-octagon-fill" aria-hidden />
             <span>{error}</span>
+          </div>
+        )}
+
+        {notice && (
+          <div className="notice-banner" role="status">
+            <i className="bi bi-info-circle-fill" aria-hidden />
+            <span>{notice}</span>
+            <button className="banner-dismiss" title="Dismiss" onClick={() => setNotice(null)}>
+              <i className="bi bi-x-lg" aria-hidden />
+            </button>
+          </div>
+        )}
+
+        {pendingJob && (
+          <div className="pending-banner" role="status">
+            <i className="bi bi-hourglass-split" aria-hidden />
+            <span>
+              Next job queued: {pendingJob.operation ?? "copy"}{" "}
+              {pendingJob.sources.length} item{pendingJob.sources.length === 1 ? "" : "s"}
+              {pendingJob.destinationDir ? ` to ${pendingJob.destinationDir}` : ""}. It will
+              load after the current job.
+            </span>
+            <button
+              className="btn btn-small"
+              onClick={() => {
+                pendingRef.current = null;
+                setPendingJob(null);
+                void drainLaunchQueue();
+              }}
+            >
+              Discard
+            </button>
           </div>
         )}
 

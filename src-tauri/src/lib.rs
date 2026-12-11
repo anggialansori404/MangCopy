@@ -5,8 +5,15 @@
 //! `job-event` Tauri events (frontend-friendly DTOs). All copy logic
 //! lives in the engine crate.
 
+mod launch;
+mod shell_integration;
+
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+use launch::LaunchJobDto;
+use shell_integration::ShellIntegrationStatus;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mangcopy_engine::{
@@ -21,6 +28,12 @@ use tauri_plugin_opener::OpenerExt;
 struct AppState {
     /// Control handle of the currently running job, if any.
     control: Mutex<Option<JobControl>>,
+    /// Launch requests (initial argv, context menu, forwarded second
+    /// instances) waiting for the frontend to preload. The frontend
+    /// holds at most one as its visible pending job; anything beyond
+    /// that stays queued here until it asks again. Full queue UI is
+    /// Phase 3.
+    pending_launches: Mutex<VecDeque<LaunchJobDto>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -434,6 +447,27 @@ async fn stat_paths(paths: Vec<String>) -> Result<Vec<SourceInfoDto>, String> {
     .map_err(|e| e.to_string())
 }
 
+/// Pop the oldest queued launch request, if any. The frontend calls
+/// this on startup and whenever `launch-job-available` fires.
+#[tauri::command]
+fn take_next_launch(state: State<'_, AppState>) -> Option<LaunchJobDto> {
+    state
+        .pending_launches
+        .lock()
+        .ok()
+        .and_then(|mut queue| queue.pop_front())
+}
+
+#[tauri::command]
+fn shell_integration_status() -> ShellIntegrationStatus {
+    shell_integration::status()
+}
+
+#[tauri::command]
+fn set_shell_integration(enabled: bool) -> Result<ShellIntegrationStatus, String> {
+    shell_integration::set_enabled(enabled)
+}
+
 #[tauri::command]
 fn open_destination(app: AppHandle, path: String) -> Result<(), String> {
     app.opener()
@@ -441,12 +475,54 @@ fn open_destination(app: AppHandle, path: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+fn focus_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn queue_launch(app: &AppHandle, job: LaunchJobDto) {
+    if job.is_empty() {
+        return;
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut queue) = state.pending_launches.lock() {
+            queue.push_back(job);
+        }
+    }
+    let _ = app.emit("launch-job-available", ());
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Initial invocation: preload (never auto-start) whatever the
+    // command line asked for. A second invocation never reaches the
+    // builder run: the single-instance plugin forwards its argv to the
+    // callback below and exits.
+    let initial_args: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let initial_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let initial_launch = launch::launch_from_argv(initial_args, &initial_cwd);
+    let mut state = AppState::default();
+    if !initial_launch.is_empty() {
+        if let Ok(queue) = state.pending_launches.get_mut() {
+            queue.push_back(initial_launch);
+        }
+    }
+
     tauri::Builder::default()
+        // Single-instance must be registered first.
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            focus_main_window(app);
+            let job = launch::launch_from_argv(args, Path::new(&cwd));
+            queue_launch(app, job);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(AppState::default())
+        .manage(state)
         .invoke_handler(tauri::generate_handler![
             start_job_cmd,
             pause_job,
@@ -455,7 +531,10 @@ pub fn run() {
             resolve_conflict,
             plan_files_cmd,
             stat_paths,
-            open_destination
+            open_destination,
+            take_next_launch,
+            shell_integration_status,
+            set_shell_integration
         ])
         .run(tauri::generate_context!())
         .expect("error while running MangCopy");

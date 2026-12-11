@@ -34,6 +34,15 @@ jobs:
           workspaces: ". -> target"
       - name: Install frontend dependencies
         run: npm ci
+      # The shell DLL must exist before Tauri bundles it as a resource
+      # (src-tauri/tauri.windows.conf.json maps it next to the exe).
+      - name: Build shell extension DLL
+        shell: pwsh
+        run: |
+          cargo build -p mangcopy-shell --release
+          if (-not (Test-Path target/release/MangCopyShell.dll)) {
+            throw "MangCopyShell.dll was not produced in target/release"
+          }
       - name: Build Tauri app (NSIS installer)
         run: npm run tauri -- build
       # Version comes from tauri.conf.json (single source of truth).
@@ -45,6 +54,7 @@ jobs:
           $version = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
           "MANGCOPY_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
           Copy-Item target/release/MangCopy.exe "target/release/MangCopy-$version-x64.exe"
+          Copy-Item target/release/MangCopyShell.dll "target/release/MangCopyShell-$version-x64.dll"
           Get-ChildItem target/release/bundle/nsis/*.exe | ForEach-Object { $_.Name }
       - name: Upload NSIS installer
         uses: actions/upload-artifact@v4
@@ -57,4 +67,10 @@ jobs:
         with:
           name: MangCopy-${{ env.MANGCOPY_VERSION }}-x64-exe
           path: target/release/MangCopy-*-x64.exe
+          if-no-files-found: error
+      - name: Upload shell extension DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: MangCopyShell-${{ env.MANGCOPY_VERSION }}-x64-dll
+          path: target/release/MangCopyShell-*-x64.dll
           if-no-files-found: error
