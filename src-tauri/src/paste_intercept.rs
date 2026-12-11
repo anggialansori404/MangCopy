@@ -135,6 +135,66 @@ pub fn parse_drop_effect(bytes: &[u8]) -> DropEffect {
     }
 }
 
+/// One `IShellWindows` entry considered as the paste destination.
+///
+/// Windows 11 Explorer tabs share a single top-level frame HWND, so
+/// several entries can match the foreground window while only one tab
+/// is actually active. The active tab is the one whose shell view
+/// window is visible; inactive tabs' views are hidden.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellWindowCandidate {
+    /// Entry's frame HWND equals the foreground window.
+    pub hwnd_matches: bool,
+    /// Entry's shell view window is visible (active tab).
+    pub view_visible: bool,
+    /// `IWebBrowserApp::Visible` for the entry.
+    pub browser_visible: bool,
+    /// Resolved filesystem folder, when the entry has one.
+    pub path: Option<String>,
+}
+
+/// Choose which shell-window entry is the foreground Explorer folder.
+///
+/// Returns `None` when the choice would be a guess (several matching
+/// entries, none provably active): the caller then re-injects Ctrl+V
+/// and lets Windows paste, rather than sending files to a wrong
+/// folder (the v0.6.0 bug: first HWND match won, which could be an
+/// inactive Downloads tab while the user stood in another folder).
+pub fn choose_shell_window(candidates: &[ShellWindowCandidate]) -> Option<usize> {
+    let matching: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| candidate.hwnd_matches && candidate.path.is_some())
+        .map(|(index, _)| index)
+        .collect();
+    if matching.len() == 1 {
+        return Some(matching[0]);
+    }
+    let visible_views: Vec<usize> = matching
+        .iter()
+        .copied()
+        .filter(|&index| candidates[index].view_visible)
+        .collect();
+    if visible_views.len() == 1 {
+        return Some(visible_views[0]);
+    }
+    if visible_views.len() > 1 {
+        // Several visible views under one frame should not happen;
+        // the first is the best available signal, still better than
+        // an arbitrary inactive tab.
+        return Some(visible_views[0]);
+    }
+    let visible_browsers: Vec<usize> = matching
+        .iter()
+        .copied()
+        .filter(|&index| candidates[index].browser_visible)
+        .collect();
+    if visible_browsers.len() == 1 {
+        return Some(visible_browsers[0]);
+    }
+    None
+}
+
 /// Handle to the running hook + worker threads. Dropping or stopping
 /// it uninstalls the hook cleanly.
 pub struct InterceptHandle {
@@ -191,10 +251,10 @@ mod windows_impl {
     use std::thread::JoinHandle;
 
     use windows::core::{Interface, BSTR};
-    use windows::Win32::Foundation::{HGLOBAL, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-        COINIT_APARTMENTTHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IServiceProvider,
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
@@ -202,6 +262,7 @@ mod windows_impl {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::System::Ole::IOleWindow;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -209,18 +270,20 @@ mod windows_impl {
         KEYEVENTF_KEYUP, VIRTUAL_KEY,
     };
     use windows::Win32::UI::Shell::{
-        FOLDERID_Desktop, Folder, Folder2, IShellFolderViewDual, IShellWindows, IWebBrowserApp,
-        SHGetKnownFolderPath, ShellWindows, KF_FLAG_DEFAULT,
+        DragQueryFileW, FOLDERID_Desktop, Folder, Folder2, IShellBrowser, IShellFolderViewDual,
+        IShellWindows, IWebBrowserApp, SHGetKnownFolderPath, SID_STopLevelBrowser, ShellWindows,
+        HDROP, KF_FLAG_DEFAULT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetMessageW,
-        PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-        KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+        CallNextHookEx, DispatchMessageW, GetClassNameW, GetForegroundWindow, GetMessageW, IsChild,
+        IsWindowVisible, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+        WM_SYSKEYDOWN,
     };
 
     use super::{
-        classify_window_class, decide, parse_drop_effect, Decision, DropEffect, ForegroundKind,
-        KeyEvent, VK_V,
+        choose_shell_window, classify_window_class, decide, parse_drop_effect, Decision,
+        DropEffect, ForegroundKind, KeyEvent, ShellWindowCandidate, VK_V,
     };
     use crate::launch::LaunchJobDto;
 
@@ -247,6 +310,29 @@ mod windows_impl {
 
     fn worker_tx() -> &'static Mutex<Option<Sender<WorkerMsg>>> {
         WORKER_TX.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Registered id of the `Shell IDList Array` clipboard format,
+    /// resolved once. Explorer always offers it for file cut/copy;
+    /// `CF_HDROP` may be delayed-rendered (notably for cut), so the
+    /// hook accepts either format as "files on the clipboard" instead
+    /// of passing cut-paste through to Windows untouched.
+    fn shell_idlist_format() -> u32 {
+        static FORMAT: OnceLock<u32> = OnceLock::new();
+        *FORMAT.get_or_init(|| unsafe {
+            let name: Vec<u16> = "Shell IDList Array\0".encode_utf16().collect();
+            RegisterClipboardFormatW(windows::core::PCWSTR(name.as_ptr()))
+        })
+    }
+
+    fn clipboard_advertises_files() -> bool {
+        unsafe {
+            if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
+                return true;
+            }
+            let idlist = shell_idlist_format();
+            idlist != 0 && IsClipboardFormatAvailable(idlist).is_ok()
+        }
     }
 
     fn key_is_down(vk: i32) -> bool {
@@ -319,7 +405,7 @@ mod windows_impl {
             }
 
             let (hwnd, kind) = foreground_kind();
-            let clipboard_has_files = IsClipboardFormatAvailable(CF_HDROP).is_ok();
+            let clipboard_has_files = clipboard_advertises_files();
             if decide(&event, kind, clipboard_has_files) != Decision::Intercept {
                 return CallNextHookEx(None, code, wparam, lparam);
             }
@@ -477,6 +563,20 @@ mod windows_impl {
     where
         F: Fn(LaunchJobDto),
     {
+        // Read the clipboard first: if the file list cannot be read
+        // (cut clipboards are delayed-rendered and the read can race
+        // Explorer), give the paste back to Windows instead of
+        // silently dropping a swallowed keystroke.
+        let (sources, effect) = read_clipboard_files_and_effect();
+        if sources.is_empty() {
+            eprintln!(
+                "MangCopy: Ctrl+V intercept: clipboard file list unreadable; \
+                 falling back to default Windows paste"
+            );
+            reinject_ctrl_v();
+            return;
+        }
+
         let folder = match kind {
             ForegroundKind::ExplorerFolder => explorer_folder_for_hwnd(hwnd),
             ForegroundKind::Desktop => desktop_folder(),
@@ -484,22 +584,22 @@ mod windows_impl {
         };
         let Some(folder) = folder.filter(|path| Path::new(path).is_dir()) else {
             // Could not resolve a real folder (This PC, search
-            // results, Recycle Bin, ...): give the paste back to
-            // Windows. The hook ignores injected events, so this
-            // cannot loop.
+            // results, Recycle Bin, ambiguous tabs, ...): give the
+            // paste back to Windows rather than guessing a folder.
+            // The hook ignores injected events, so this cannot loop.
+            eprintln!(
+                "MangCopy: Ctrl+V intercept: destination folder unresolved; \
+                 falling back to default Windows paste"
+            );
             reinject_ctrl_v();
             return;
         };
 
-        let sources = clipboard_file_paths();
-        if sources.is_empty() {
-            // Clipboard changed between the hook check and now; there
-            // is nothing to paste. Do not re-inject: the new clipboard
-            // content is not files and Explorer paste would be a
-            // no-op or worse.
-            return;
-        }
-        let effect = read_drop_effect();
+        eprintln!(
+            "MangCopy: Ctrl+V intercept: {} source(s), effect {}, destination {folder}",
+            sources.len(),
+            effect.operation()
+        );
         on_paste(LaunchJobDto {
             sources,
             destination_dir: Some(folder),
@@ -512,11 +612,18 @@ mod windows_impl {
 
     /// Resolve the filesystem folder shown by the Explorer window with
     /// the given HWND, via the documented IShellWindows COM API.
+    ///
+    /// Windows 11 tabs share one frame HWND, so every matching entry
+    /// is collected and the active tab (visible shell view) is chosen
+    /// via [`choose_shell_window`]; an ambiguous match resolves to
+    /// `None` and the caller falls back to default Windows paste
+    /// instead of guessing a folder.
     fn explorer_folder_for_hwnd(target_hwnd: isize) -> Option<String> {
         unsafe {
             let shell_windows: IShellWindows =
                 CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
             let count = shell_windows.Count().ok()?;
+            let mut candidates: Vec<ShellWindowCandidate> = Vec::new();
             for index in 0..count {
                 let Ok(dispatch) = shell_windows.Item(&VARIANT::from(index)) else {
                     continue;
@@ -524,24 +631,78 @@ mod windows_impl {
                 let Ok(browser) = dispatch.cast::<IWebBrowserApp>() else {
                     continue;
                 };
-                let Ok(hwnd) = browser.HWND() else {
-                    continue;
-                };
-                if hwnd.0 != target_hwnd {
+                let hwnd_matches = browser
+                    .HWND()
+                    .map(|hwnd| hwnd.0 == target_hwnd)
+                    .unwrap_or(false);
+                if !hwnd_matches {
                     continue;
                 }
-                let document = browser.Document().ok()?;
-                let view: IShellFolderViewDual = document.cast().ok()?;
-                let folder: Folder = view.Folder().ok()?;
-                let item = folder.cast::<Folder2>().ok()?.Self_().ok()?;
-                let path: BSTR = item.Path().ok()?;
-                let path = path.to_string();
-                if path.is_empty() {
-                    return None;
-                }
-                return Some(path);
+                let path = (|| -> Option<String> {
+                    let document = browser.Document().ok()?;
+                    let view: IShellFolderViewDual = document.cast().ok()?;
+                    let folder: Folder = view.Folder().ok()?;
+                    let item = folder.cast::<Folder2>().ok()?.Self_().ok()?;
+                    let path: BSTR = item.Path().ok()?;
+                    let path = path.to_string();
+                    (!path.is_empty()).then_some(path)
+                })();
+                candidates.push(ShellWindowCandidate {
+                    hwnd_matches,
+                    view_visible: shell_view_visible(&dispatch, target_hwnd),
+                    browser_visible: browser
+                        .Visible()
+                        .map(|visible| visible.0 != 0)
+                        .unwrap_or(false),
+                    path,
+                });
             }
-            None
+            let chosen = choose_shell_window(&candidates);
+            eprintln!(
+                "MangCopy: Ctrl+V intercept: {} shell window(s) match foreground HWND, \
+                 {} with visible view; chosen destination: {}",
+                candidates.len(),
+                candidates.iter().filter(|c| c.view_visible).count(),
+                chosen
+                    .and_then(|index| candidates[index].path.as_deref())
+                    .unwrap_or("<unresolved>")
+            );
+            chosen.and_then(|index| candidates[index].path.clone())
+        }
+    }
+
+    /// Is this shell-window entry the active tab of the foreground
+    /// frame? Resolves the entry's shell view window through
+    /// `IServiceProvider` → `IShellBrowser::QueryActiveShellView` →
+    /// `IOleWindow::GetWindow` and checks visibility. Inactive
+    /// Windows 11 tabs keep their view windows hidden.
+    fn shell_view_visible(
+        dispatch: &windows::Win32::System::Com::IDispatch,
+        target_hwnd: isize,
+    ) -> bool {
+        unsafe {
+            let Ok(provider) = dispatch.cast::<IServiceProvider>() else {
+                return false;
+            };
+            let Ok(browser) = provider.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) else {
+                return false;
+            };
+            let Ok(view) = browser.QueryActiveShellView() else {
+                return false;
+            };
+            let Ok(ole_window) = view.cast::<IOleWindow>() else {
+                return false;
+            };
+            let Ok(view_hwnd) = ole_window.GetWindow() else {
+                return false;
+            };
+            if view_hwnd.0.is_null() || !IsWindowVisible(view_hwnd).as_bool() {
+                return false;
+            }
+            // The visible view must belong to the foreground frame
+            // (or be the frame itself), not to some other window.
+            view_hwnd.0 as isize == target_hwnd
+                || IsChild(HWND(target_hwnd as *mut core::ffi::c_void), view_hwnd).as_bool()
         }
     }
 
@@ -554,21 +715,64 @@ mod windows_impl {
         }
     }
 
-    fn clipboard_file_paths() -> Vec<String> {
-        clipboard_win::get_clipboard::<Vec<String>, _>(clipboard_win::formats::FileList)
-            .unwrap_or_default()
+    /// Open the clipboard, retrying briefly: another process (often
+    /// Explorer itself, rendering a cut clipboard on demand) may hold
+    /// it for a few milliseconds.
+    fn open_clipboard_with_retries() -> bool {
+        for attempt in 0..20 {
+            if unsafe { OpenClipboard(None) }.is_ok() {
+                return true;
+            }
+            if attempt + 1 < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        false
+    }
+
+    /// Read the clipboard file list and drop effect in one open
+    /// session, directly via Win32. `GetClipboardData(CF_HDROP)`
+    /// triggers delayed rendering, which is how Explorer serves the
+    /// file list for a cut; reading both formats under one
+    /// `OpenClipboard` also keeps them consistent with each other.
+    fn read_clipboard_files_and_effect() -> (Vec<String>, DropEffect) {
+        unsafe {
+            if !open_clipboard_with_retries() {
+                return (Vec::new(), DropEffect::Copy);
+            }
+            let mut paths = Vec::new();
+            if let Ok(handle) = GetClipboardData(CF_HDROP) {
+                let hdrop = HDROP(handle.0);
+                let count = DragQueryFileW(hdrop, u32::MAX, None);
+                for index in 0..count {
+                    let len = DragQueryFileW(hdrop, index, None);
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buffer = vec![0u16; len as usize + 1];
+                    let written = DragQueryFileW(hdrop, index, Some(&mut buffer));
+                    if written > 0 {
+                        paths.push(String::from_utf16_lossy(&buffer[..written as usize]));
+                    }
+                }
+            }
+            let result = (paths, read_drop_effect_locked());
+            let _ = CloseClipboard();
+            result
+        }
     }
 
     /// Read the `Preferred DropEffect` format: DROPEFFECT_MOVE means
-    /// the user cut the files, so paste is a move.
-    fn read_drop_effect() -> DropEffect {
+    /// the user cut the files, so paste is a move. Caller must hold
+    /// the clipboard open.
+    fn read_drop_effect_locked() -> DropEffect {
         unsafe {
             let format_name: Vec<u16> = "Preferred DropEffect\0".encode_utf16().collect();
             let format = RegisterClipboardFormatW(windows::core::PCWSTR(format_name.as_ptr()));
-            if format == 0 || OpenClipboard(None).is_err() {
+            if format == 0 {
                 return DropEffect::Copy;
             }
-            let effect = (|| {
+            (|| {
                 let handle = HGLOBAL(GetClipboardData(format).ok()?.0);
                 let ptr = GlobalLock(handle);
                 if ptr.is_null() {
@@ -580,14 +784,12 @@ mod windows_impl {
                 let _ = GlobalUnlock(handle);
                 Some(effect)
             })()
-            .unwrap_or(DropEffect::Copy);
-            let _ = CloseClipboard();
-            effect
+            .unwrap_or(DropEffect::Copy)
         }
     }
 
     pub fn clear_clipboard_if_matches(sources: &[String]) {
-        let current = clipboard_file_paths();
+        let (current, _) = read_clipboard_files_and_effect();
         let mut current_sorted: Vec<&String> = current.iter().collect();
         let mut sources_sorted: Vec<&String> = sources.iter().collect();
         current_sorted.sort();
@@ -596,7 +798,7 @@ mod windows_impl {
             return;
         }
         unsafe {
-            if OpenClipboard(None).is_ok() {
+            if open_clipboard_with_retries() {
                 let _ = EmptyClipboard();
                 let _ = CloseClipboard();
             }
@@ -744,6 +946,74 @@ mod tests {
             decide(&event, ForegroundKind::ExplorerFolder, true),
             Decision::PassThrough
         );
+    }
+
+    fn candidate(view_visible: bool, browser_visible: bool, path: &str) -> ShellWindowCandidate {
+        ShellWindowCandidate {
+            hwnd_matches: true,
+            view_visible,
+            browser_visible,
+            path: Some(path.to_string()),
+        }
+    }
+
+    #[test]
+    fn active_tab_wins_over_first_hwnd_match() {
+        // Regression (v0.6.0): Windows 11 tabs share one frame HWND;
+        // first-match returned the inactive Downloads tab while the
+        // user stood in Software/Utilitas.
+        let candidates = vec![
+            candidate(false, true, "C:\\Users\\anggi\\Downloads"),
+            candidate(true, true, "D:\\Software\\Utilitas"),
+        ];
+        assert_eq!(choose_shell_window(&candidates), Some(1));
+    }
+
+    #[test]
+    fn single_matching_window_is_chosen() {
+        let candidates = vec![candidate(false, false, "D:\\Software\\Utilitas")];
+        assert_eq!(choose_shell_window(&candidates), Some(0));
+    }
+
+    #[test]
+    fn ambiguous_tabs_resolve_to_none_instead_of_guessing() {
+        // Several matching entries, none provably active: caller
+        // re-injects Ctrl+V and Windows pastes into the right folder.
+        let candidates = vec![
+            candidate(false, true, "C:\\Users\\anggi\\Downloads"),
+            candidate(false, true, "D:\\Software\\Utilitas"),
+        ];
+        assert_eq!(choose_shell_window(&candidates), None);
+    }
+
+    #[test]
+    fn sole_visible_browser_breaks_the_tie() {
+        let candidates = vec![
+            candidate(false, false, "C:\\Users\\anggi\\Downloads"),
+            candidate(false, true, "D:\\Software\\Utilitas"),
+        ];
+        assert_eq!(choose_shell_window(&candidates), Some(1));
+    }
+
+    #[test]
+    fn non_matching_and_pathless_entries_are_ignored() {
+        let candidates = vec![
+            ShellWindowCandidate {
+                hwnd_matches: false,
+                view_visible: true,
+                browser_visible: true,
+                path: Some("C:\\Users\\anggi\\Downloads".to_string()),
+            },
+            ShellWindowCandidate {
+                hwnd_matches: true,
+                view_visible: true,
+                browser_visible: true,
+                path: None,
+            },
+            candidate(true, true, "D:\\Software\\Utilitas"),
+        ];
+        assert_eq!(choose_shell_window(&candidates), Some(2));
+        assert_eq!(choose_shell_window(&[]), None);
     }
 
     #[test]

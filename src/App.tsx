@@ -279,9 +279,17 @@ export default function App() {
         // A retained destination alone does not block an Explorer
         // launch; selected sources are the work worth protecting.
         const setupOccupied = sourcesRef.current.length > 0;
+        // A ready paste job (sources + destination, e.g. intercepted
+        // Ctrl+V or Paste with MangCopy) is an explicit user action:
+        // it replaces an idle setup view instead of queueing behind
+        // it, so the dialog always shows the folder just pasted into
+        // rather than a retained destination from an earlier job.
+        const readyPasteJob =
+          job.sources.length > 0 && Boolean(job.destinationDir);
         const canLoad =
           phaseRef.current !== "running" &&
-          ((job.queueFront && !setupOccupied) ||
+          ((readyPasteJob && queueRef.current.waiting.length === 0) ||
+            (job.queueFront && !setupOccupied) ||
             (phaseRef.current === "setup" &&
               !setupOccupied &&
               queueRef.current.waiting.length === 0) ||
