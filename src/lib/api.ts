@@ -38,7 +38,14 @@ export interface JobReport {
 }
 
 export type JobEvent =
-  | { type: "jobStarted"; totalFiles: number; totalBytes: number }
+  | {
+      type: "jobStarted";
+      jobId: number;
+      job: QueuedJob;
+      plannedFiles: PlannedFile[];
+      totalFiles: number;
+      totalBytes: number;
+    }
   | { type: "fileStarted"; source: string; destination: string; size: number }
   | {
       type: "progress";
@@ -68,7 +75,7 @@ export type JobEvent =
       ok: boolean;
       mode: VerifyMode;
     }
-  | { type: "jobFinished"; report: JobReport };
+  | { type: "jobFinished"; jobId: number; report: JobReport; willAdvance: boolean };
 
 export type ConflictEvent = Extract<JobEvent, { type: "conflict" }>;
 
@@ -80,8 +87,74 @@ export interface JobRequest {
   verifyMode: VerifyMode;
 }
 
-export function startJob(request: JobRequest): Promise<void> {
-  return invoke("start_job_cmd", { request });
+export interface QueuedJob {
+  id: number;
+  request: JobRequest | null;
+  launch: LaunchJob | null;
+  origin: string;
+  totalSize: number | null;
+  enqueuedAtMs: number;
+}
+
+export interface QueueSnapshot {
+  running: QueuedJob | null;
+  waiting: QueuedJob[];
+  queueRunning: boolean;
+  queuePaused: boolean;
+}
+
+export function startJob(
+  request: JobRequest,
+  totalSize: number | null = null,
+  origin = "setup",
+): Promise<QueueSnapshot> {
+  return invoke("start_job_cmd", { request, totalSize, origin });
+}
+
+export function enqueueJob(
+  request: JobRequest,
+  totalSize: number | null = null,
+  origin = "setup",
+): Promise<QueueSnapshot> {
+  return invoke("enqueue_job_cmd", { request, totalSize, origin });
+}
+
+export function enqueueLaunch(launch: LaunchJob): Promise<QueueSnapshot> {
+  return invoke("enqueue_launch_cmd", { launch });
+}
+
+export function getQueue(): Promise<QueueSnapshot> {
+  return invoke("get_queue");
+}
+
+export function startQueue(): Promise<QueueSnapshot> {
+  return invoke("start_queue_cmd");
+}
+
+export function setQueuePaused(paused: boolean): Promise<QueueSnapshot> {
+  return invoke("set_queue_paused_cmd", { paused });
+}
+
+export function removeQueueJob(id: number): Promise<QueueSnapshot> {
+  return invoke("remove_queue_job_cmd", { id });
+}
+
+export function clearQueue(): Promise<QueueSnapshot> {
+  return invoke("clear_queue_cmd");
+}
+
+export function onQueueChanged(
+  handler: (queue: QueueSnapshot) => void,
+): Promise<UnlistenFn> {
+  return listen<QueueSnapshot>("queue-changed", (e) => handler(e.payload));
+}
+
+export function onAppError(handler: (error: string) => void): Promise<UnlistenFn> {
+  return listen<string>("app-error", (e) => handler(e.payload));
+}
+
+export function onAppNotice(handler: (notice: string) => void): Promise<UnlistenFn> {
+  return listen<string>("app-notice", (e) => handler(e.payload));
 }
 
 export function pauseJob(): Promise<void> {
@@ -131,6 +204,7 @@ export interface LaunchJob {
   operation: Operation | null;
   paste: boolean;
   error: string | null;
+  queueFront: boolean;
 }
 
 export interface ShellIntegrationStatus {
@@ -159,4 +233,72 @@ export function setShellIntegration(
   enabled: boolean,
 ): Promise<ShellIntegrationStatus> {
   return invoke("set_shell_integration", { enabled });
+}
+
+export type ThemePreference = "system" | "light" | "dark";
+
+export interface Settings {
+  defaultVerifyMode: VerifyMode;
+  defaultConflictPolicy: ConflictPolicy;
+  theme: ThemePreference;
+  queueAutoAdvance: boolean;
+  completionSound: boolean;
+  closeToTray: boolean;
+}
+
+export function getSettings(): Promise<Settings> {
+  return invoke("get_settings");
+}
+
+export function updateSettings(settings: Settings): Promise<Settings> {
+  return invoke("update_settings", { settings });
+}
+
+export function onSettingsChanged(
+  handler: (settings: Settings) => void,
+): Promise<UnlistenFn> {
+  return listen<Settings>("settings-changed", (e) => handler(e.payload));
+}
+
+export interface HistoryFailure {
+  source: string;
+  error: string;
+}
+
+export interface HistoryEntry {
+  id: string;
+  finishedAtMs: number;
+  operation: Operation;
+  sources: string[];
+  destinationDir: string;
+  verifyMode: VerifyMode;
+  conflictPolicy: ConflictPolicy;
+  copied: number;
+  skipped: number;
+  failed: number;
+  verified: number;
+  totalFiles: number;
+  totalBytes: number;
+  bytesDone: number;
+  durationMs: number;
+  outcome: "success" | "warnings" | "failed" | "cancelled";
+  failures: HistoryFailure[];
+}
+
+export function getHistory(): Promise<HistoryEntry[]> {
+  return invoke("get_history");
+}
+
+export function removeHistoryEntry(id: string): Promise<void> {
+  return invoke("remove_history_entry", { id });
+}
+
+export function clearHistory(): Promise<void> {
+  return invoke("clear_history");
+}
+
+export function onHistoryChanged(
+  handler: (history: HistoryEntry[]) => void,
+): Promise<UnlistenFn> {
+  return listen<HistoryEntry[]>("history-changed", (e) => handler(e.payload));
 }

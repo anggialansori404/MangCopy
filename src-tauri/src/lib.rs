@@ -1,52 +1,52 @@
 //! MangCopy Tauri shell.
 //!
-//! Thin layer over `mangcopy-engine`: commands start/control a job and a
-//! forwarding thread re-emits engine events to the frontend as
-//! `job-event` Tauri events (frontend-friendly DTOs). All copy logic
-//! lives in the engine crate.
+//! Thin layer over `mangcopy-engine`: commands enqueue/start/control
+//! jobs, a forwarding thread re-emits engine events to the frontend as
+//! `job-event` Tauri events (frontend-friendly DTOs), and finished jobs
+//! are recorded to history before the queue advances. All copy logic
+//! lives in the engine crate; queue decisions live in [`queue`].
 
 mod launch;
+mod queue;
 mod shell_integration;
+mod storage;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use launch::LaunchJobDto;
+use queue::{JobRequest, QueueSnapshot, QueueState, QueuedJob, StartNext, SubmitOutcome};
 use shell_integration::ShellIntegrationStatus;
-use std::time::{SystemTime, UNIX_EPOCH};
+use storage::{HistoryEntry, HistoryFailure, Settings, StoragePaths};
 
 use mangcopy_engine::{
     plan_files, start_job, ConflictDecision, ConflictPolicy, Event, FileStatus, JobControl,
     JobReport, JobSpec, Operation, VerifyMode,
 };
-use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 
 #[derive(Default)]
 struct AppState {
     /// Control handle of the currently running job, if any.
     control: Mutex<Option<JobControl>>,
-    /// Launch requests (initial argv, context menu, forwarded second
-    /// instances) waiting for the frontend to preload. The frontend
-    /// holds at most one as its visible pending job; anything beyond
-    /// that stays queued here until it asks again. Full queue UI is
-    /// Phase 3.
+    /// Runnable / needs-setup jobs waiting behind the running job.
+    queue: Mutex<QueueState>,
+    /// Launch requests that arrived while idle, waiting for the
+    /// frontend to preload the first one into the setup view. Launches
+    /// that arrive while a job runs go straight into `queue` instead.
     pending_launches: Mutex<VecDeque<LaunchJobDto>>,
+    settings: Mutex<Settings>,
+    history: Mutex<Vec<HistoryEntry>>,
+    storage_paths: Mutex<Option<StoragePaths>>,
+    history_counter: AtomicU64,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JobRequest {
-    sources: Vec<String>,
-    destination_dir: String,
-    operation: String,       // "copy" | "move"
-    conflict_policy: String, // "ask" | "overwrite" | "skip" | "rename"
-    verify_mode: String,     // "none" | "crc32" | "sha256"
-}
-
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct PlannedFileDto {
     source: String,
@@ -86,7 +86,9 @@ struct ReportDto {
 }
 
 /// Engine events reshaped for the frontend (camelCase, paths as strings,
-/// timestamps as unix millis).
+/// timestamps as unix millis). `jobStarted` carries the queued job and
+/// its planned file list so auto-advanced jobs can rebuild the copy
+/// view without a separate round-trip.
 #[derive(Debug, Serialize, Clone)]
 #[serde(
     tag = "type",
@@ -95,6 +97,9 @@ struct ReportDto {
 )]
 enum JobEventDto {
     JobStarted {
+        job_id: u64,
+        job: Box<QueuedJob>,
+        planned_files: Vec<PlannedFileDto>,
         total_files: usize,
         total_bytes: u64,
     },
@@ -143,7 +148,12 @@ enum JobEventDto {
         mode: String,
     },
     JobFinished {
+        job_id: u64,
         report: ReportDto,
+        /// True when another ready job is about to auto-start, so the
+        /// frontend should stay in the running view instead of showing
+        /// a done summary that would immediately be replaced.
+        will_advance: bool,
     },
 }
 
@@ -154,6 +164,13 @@ fn path_string(path: &Path) -> String {
 fn time_ms(time: Option<SystemTime>) -> Option<i64> {
     time.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn status_string(status: FileStatus) -> String {
@@ -198,12 +215,21 @@ fn report_dto(report: &JobReport) -> ReportDto {
     }
 }
 
-fn event_dto(event: Event) -> JobEventDto {
+struct EventContext {
+    job: QueuedJob,
+    planned_files: Vec<PlannedFileDto>,
+    will_advance: bool,
+}
+
+fn event_dto(event: Event, context: &EventContext) -> JobEventDto {
     match event {
         Event::JobStarted {
             total_files,
             total_bytes,
         } => JobEventDto::JobStarted {
+            job_id: context.job.id,
+            job: Box::new(context.job.clone()),
+            planned_files: context.planned_files.clone(),
             total_files,
             total_bytes,
         },
@@ -282,17 +308,14 @@ fn event_dto(event: Event) -> JobEventDto {
             mode: mode_string(mode),
         },
         Event::JobFinished { report } => JobEventDto::JobFinished {
+            job_id: context.job.id,
             report: report_dto(&report),
+            will_advance: context.will_advance,
         },
     }
 }
 
-#[tauri::command]
-fn start_job_cmd(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    request: JobRequest,
-) -> Result<(), String> {
+fn validate_request(request: &JobRequest) -> Result<JobSpec, String> {
     let operation = match request.operation.as_str() {
         "copy" => Operation::Copy,
         "move" => Operation::Move,
@@ -314,7 +337,9 @@ fn start_job_cmd(
     if request.sources.is_empty() {
         return Err("no sources selected".to_string());
     }
-
+    if request.destination_dir.trim().is_empty() {
+        return Err("no destination folder selected".to_string());
+    }
     let mut spec = JobSpec::new(
         request.sources.iter().map(PathBuf::from).collect(),
         PathBuf::from(&request.destination_dir),
@@ -322,27 +347,379 @@ fn start_job_cmd(
     spec.operation = operation;
     spec.conflict_policy = conflict_policy;
     spec.verify_mode = verify_mode;
+    Ok(spec)
+}
 
-    let mut slot = state.control.lock().map_err(|_| "state poisoned")?;
-    if slot.is_some() {
-        return Err("a job is already running".to_string());
+fn current_settings(app: &AppHandle) -> Settings {
+    app.state::<AppState>()
+        .settings
+        .lock()
+        .map(|settings| settings.clone())
+        .unwrap_or_default()
+}
+
+fn queue_snapshot(app: &AppHandle) -> QueueSnapshot {
+    app.state::<AppState>()
+        .queue
+        .lock()
+        .map(|queue| queue.snapshot())
+        .unwrap_or(QueueSnapshot {
+            running: None,
+            waiting: Vec::new(),
+            queue_running: false,
+            queue_paused: false,
+        })
+}
+
+fn emit_queue(app: &AppHandle) -> QueueSnapshot {
+    let snapshot = queue_snapshot(app);
+    let _ = app.emit("queue-changed", snapshot.clone());
+    snapshot
+}
+
+fn emit_history(app: &AppHandle) {
+    if let Ok(history) = app.state::<AppState>().history.lock() {
+        let _ = app.emit("history-changed", history.clone());
     }
-    let running = start_job(spec);
-    *slot = Some(running.control.clone());
-    drop(slot);
+}
 
-    // Forward engine events to the frontend; clear the control slot when
-    // the job ends so the next job can start.
-    std::thread::spawn(move || {
-        for event in &running.events {
-            let _ = app.emit("job-event", event_dto(event));
+fn will_advance(app: &AppHandle) -> bool {
+    let settings = current_settings(app);
+    if !settings.queue_auto_advance {
+        return false;
+    }
+    let snapshot = queue_snapshot(app);
+    snapshot.queue_running
+        && !snapshot.queue_paused
+        && snapshot
+            .waiting
+            .first()
+            .map(|job| job.is_ready())
+            .unwrap_or(false)
+}
+
+fn history_entry(app: &AppHandle, job: &QueuedJob, report: &JobReport) -> Option<HistoryEntry> {
+    let request = job.request.as_ref()?;
+    let copied = report.succeeded();
+    let skipped = report.count(FileStatus::Skipped);
+    let failed = report.count(FileStatus::Failed);
+    let verified = report
+        .outcomes
+        .iter()
+        .filter(|outcome| outcome.verified == Some(true))
+        .count();
+    let outcome = if report.cancelled {
+        "cancelled"
+    } else if failed > 0 && copied == 0 {
+        "failed"
+    } else if failed > 0 || skipped > 0 {
+        "warnings"
+    } else {
+        "success"
+    };
+    let counter = app
+        .state::<AppState>()
+        .history_counter
+        .fetch_add(1, Ordering::Relaxed);
+    let finished_at_ms = now_ms();
+    Some(HistoryEntry {
+        id: format!("{finished_at_ms}-{counter}"),
+        finished_at_ms,
+        operation: request.operation.clone(),
+        sources: request.sources.clone(),
+        destination_dir: request.destination_dir.clone(),
+        verify_mode: request.verify_mode.clone(),
+        conflict_policy: request.conflict_policy.clone(),
+        copied,
+        skipped,
+        failed,
+        verified,
+        total_files: report.total_files,
+        total_bytes: report.total_bytes,
+        bytes_done: report.bytes_done,
+        duration_ms: report.elapsed.as_millis() as u64,
+        outcome: outcome.to_string(),
+        failures: report
+            .failures()
+            .into_iter()
+            .map(|outcome| HistoryFailure {
+                source: path_string(&outcome.source),
+                error: outcome
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "failed".to_string()),
+            })
+            .collect(),
+    })
+}
+
+fn record_history(app: &AppHandle, job: &QueuedJob, report: &JobReport) {
+    let Some(entry) = history_entry(app, job, report) else {
+        return;
+    };
+    let state = app.state::<AppState>();
+    let entries = {
+        let Ok(mut history) = state.history.lock() else {
+            return;
+        };
+        storage::push_history(&mut history, entry);
+        history.clone()
+    };
+    if let Ok(paths) = state.storage_paths.lock() {
+        if let Some(paths) = paths.as_ref() {
+            if let Err(error) = storage::save_history(&paths.history, &entries) {
+                eprintln!("MangCopy: could not save history: {error}");
+            }
         }
-        let _ = running.join();
+    }
+    let _ = app.emit("history-changed", entries);
+}
+
+#[cfg(windows)]
+fn completion_beep() {
+    // System default beep; respects the user's Windows sound scheme.
+    unsafe {
+        let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(
+            windows::Win32::UI::WindowsAndMessaging::MB_OK,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn completion_beep() {}
+
+fn push_launch_inbox(app: &AppHandle, mut job: LaunchJobDto, queue_front: bool) {
+    job.queue_front = queue_front;
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut queue) = state.pending_launches.lock() {
+            queue.push_back(job);
+        }
+    }
+    let _ = app.emit("launch-job-available", ());
+}
+
+/// Act on a queue decision: start the job, or hand an incomplete
+/// launch to the setup view.
+fn handle_start_next(app: &AppHandle, outcome: StartNext) {
+    match outcome {
+        StartNext::Started(job) => launch_queued_job(app.clone(), job),
+        StartNext::NeedsSetup(job) => {
+            if let Some(launch) = job.launch {
+                push_launch_inbox(app, launch, true);
+            }
+            emit_queue(app);
+        }
+        StartNext::None => {
+            emit_queue(app);
+        }
+    }
+}
+
+fn finish_and_advance(app: &AppHandle) {
+    let auto_advance = current_settings(app).queue_auto_advance;
+    let outcome = app
+        .state::<AppState>()
+        .queue
+        .lock()
+        .map(|mut queue| queue.finish_running(auto_advance))
+        .unwrap_or(StartNext::None);
+    handle_start_next(app, outcome);
+}
+
+/// Start one ready queued job on the engine and forward its events.
+/// On finish: record history, optionally beep, then advance the queue.
+fn launch_queued_job(app: AppHandle, job: QueuedJob) {
+    let Some(request) = job.request.clone() else {
+        finish_and_advance(&app);
+        return;
+    };
+    let spec = match validate_request(&request) {
+        Ok(spec) => spec,
+        Err(error) => {
+            let _ = app.emit("app-error", error);
+            finish_and_advance(&app);
+            return;
+        }
+    };
+    let planned_files = plan_files(&spec.sources, &spec.destination_dir)
+        .into_iter()
+        .map(|file| PlannedFileDto {
+            source: path_string(&file.source),
+            destination: path_string(&file.destination),
+            size: file.size,
+        })
+        .collect::<Vec<_>>();
+
+    let running = start_job(spec);
+    if let Ok(mut slot) = app.state::<AppState>().control.lock() {
+        *slot = Some(running.control.clone());
+    }
+    emit_queue(&app);
+
+    std::thread::spawn(move || {
+        let mut context = EventContext {
+            job: job.clone(),
+            planned_files,
+            will_advance: false,
+        };
+        for event in &running.events {
+            if matches!(event, Event::JobFinished { .. }) {
+                context.will_advance = will_advance(&app);
+            }
+            let _ = app.emit("job-event", event_dto(event, &context));
+        }
+        let report = running.join().ok();
         if let Ok(mut slot) = app.state::<AppState>().control.lock() {
             *slot = None;
         }
+        if let Some(report) = report.as_ref() {
+            record_history(&app, &job, report);
+            if !report.cancelled && current_settings(&app).completion_sound {
+                completion_beep();
+            }
+        }
+        finish_and_advance(&app);
     });
-    Ok(())
+}
+
+#[tauri::command]
+fn start_job_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: JobRequest,
+    total_size: Option<u64>,
+    origin: Option<String>,
+) -> Result<QueueSnapshot, String> {
+    validate_request(&request)?;
+    let outcome = state
+        .queue
+        .lock()
+        .map_err(|_| "state poisoned")?
+        .submit_and_start(
+            request,
+            origin.as_deref().unwrap_or("setup"),
+            total_size,
+            now_ms(),
+        );
+    match outcome {
+        SubmitOutcome::Started(job) => launch_queued_job(app.clone(), job),
+        SubmitOutcome::NeedsSetup(job) => {
+            if let Some(launch) = job.launch {
+                push_launch_inbox(&app, launch, true);
+            }
+        }
+        SubmitOutcome::Queued(_) => {}
+    }
+    Ok(emit_queue(&app))
+}
+
+#[tauri::command]
+fn enqueue_job_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: JobRequest,
+    total_size: Option<u64>,
+    origin: Option<String>,
+) -> Result<QueueSnapshot, String> {
+    validate_request(&request)?;
+    state
+        .queue
+        .lock()
+        .map_err(|_| "state poisoned")?
+        .enqueue_ready(
+            request,
+            origin.as_deref().unwrap_or("setup"),
+            total_size,
+            now_ms(),
+        );
+    Ok(emit_queue(&app))
+}
+
+fn launch_to_request(app: &AppHandle, launch: &LaunchJobDto) -> Option<JobRequest> {
+    let destination_dir = launch.destination_dir.clone()?;
+    if launch.sources.is_empty() {
+        return None;
+    }
+    let settings = current_settings(app);
+    Some(JobRequest {
+        sources: launch.sources.clone(),
+        destination_dir,
+        operation: launch
+            .operation
+            .clone()
+            .unwrap_or_else(|| "copy".to_string()),
+        conflict_policy: settings.default_conflict_policy,
+        verify_mode: settings.default_verify_mode,
+    })
+}
+
+fn enqueue_launch(app: &AppHandle, launch: LaunchJobDto) {
+    let state = app.state::<AppState>();
+    if let Ok(mut queue) = state.queue.lock() {
+        if let Some(request) = launch_to_request(app, &launch) {
+            queue.enqueue_ready(request, "launch", None, now_ms());
+        } else {
+            queue.enqueue_launch(launch, "launch", None, now_ms());
+        }
+    }
+    emit_queue(app);
+}
+
+#[tauri::command]
+fn enqueue_launch_cmd(app: AppHandle, launch: LaunchJobDto) -> QueueSnapshot {
+    enqueue_launch(&app, launch);
+    queue_snapshot(&app)
+}
+
+#[tauri::command]
+fn get_queue(app: AppHandle) -> QueueSnapshot {
+    queue_snapshot(&app)
+}
+
+#[tauri::command]
+fn start_queue_cmd(app: AppHandle, state: State<'_, AppState>) -> Result<QueueSnapshot, String> {
+    let outcome = state
+        .queue
+        .lock()
+        .map_err(|_| "state poisoned")?
+        .start_next_manual();
+    handle_start_next(&app, outcome);
+    Ok(queue_snapshot(&app))
+}
+
+#[tauri::command]
+fn set_queue_paused_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paused: bool,
+) -> Result<QueueSnapshot, String> {
+    let outcome = state
+        .queue
+        .lock()
+        .map_err(|_| "state poisoned")?
+        .set_paused(paused);
+    handle_start_next(&app, outcome);
+    Ok(queue_snapshot(&app))
+}
+
+#[tauri::command]
+fn remove_queue_job_cmd(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: u64,
+) -> Result<QueueSnapshot, String> {
+    state.queue.lock().map_err(|_| "state poisoned")?.remove(id);
+    Ok(emit_queue(&app))
+}
+
+#[tauri::command]
+fn clear_queue_cmd(app: AppHandle, state: State<'_, AppState>) -> Result<QueueSnapshot, String> {
+    state
+        .queue
+        .lock()
+        .map_err(|_| "state poisoned")?
+        .clear_waiting();
+    Ok(emit_queue(&app))
 }
 
 fn with_control<F: FnOnce(&JobControl)>(state: &State<'_, AppState>, f: F) {
@@ -447,8 +824,8 @@ async fn stat_paths(paths: Vec<String>) -> Result<Vec<SourceInfoDto>, String> {
     .map_err(|e| e.to_string())
 }
 
-/// Pop the oldest queued launch request, if any. The frontend calls
-/// this on startup and whenever `launch-job-available` fires.
+/// Pop the oldest idle launch request, if any. The frontend calls this
+/// on startup and whenever `launch-job-available` fires.
 #[tauri::command]
 fn take_next_launch(state: State<'_, AppState>) -> Option<LaunchJobDto> {
     state
@@ -456,6 +833,80 @@ fn take_next_launch(state: State<'_, AppState>) -> Option<LaunchJobDto> {
         .lock()
         .ok()
         .and_then(|mut queue| queue.pop_front())
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> Settings {
+    state
+        .settings
+        .lock()
+        .map(|settings| settings.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: Settings,
+) -> Result<Settings, String> {
+    let settings = settings.normalized();
+    if let Ok(mut current) = state.settings.lock() {
+        *current = settings.clone();
+    }
+    if let Ok(paths) = state.storage_paths.lock() {
+        if let Some(paths) = paths.as_ref() {
+            storage::save_settings(&paths.settings, &settings)?;
+        }
+    }
+    update_tray_visibility(&app, settings.close_to_tray);
+    let _ = app.emit("settings-changed", settings.clone());
+    Ok(settings)
+}
+
+#[tauri::command]
+fn get_history(state: State<'_, AppState>) -> Vec<HistoryEntry> {
+    state
+        .history
+        .lock()
+        .map(|history| history.clone())
+        .unwrap_or_default()
+}
+
+fn save_history_state(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let entries = state
+        .history
+        .lock()
+        .map(|history| history.clone())
+        .unwrap_or_default();
+    if let Ok(paths) = state.storage_paths.lock() {
+        if let Some(paths) = paths.as_ref() {
+            storage::save_history(&paths.history, &entries)?;
+        }
+    }
+    let _ = app.emit("history-changed", entries);
+    Ok(())
+}
+
+#[tauri::command]
+fn remove_history_entry(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    if let Ok(mut history) = state.history.lock() {
+        history.retain(|entry| entry.id != id);
+    }
+    save_history_state(&app)
+}
+
+#[tauri::command]
+fn clear_history(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(mut history) = state.history.lock() {
+        history.clear();
+    }
+    save_history_state(&app)
 }
 
 #[tauri::command]
@@ -487,13 +938,98 @@ fn queue_launch(app: &AppHandle, job: LaunchJobDto) {
     if job.is_empty() {
         return;
     }
-    if let Some(state) = app.try_state::<AppState>() {
-        if let Ok(mut queue) = state.pending_launches.lock() {
-            queue.push_back(job);
-        }
+    // While a job runs, Explorer/CLI launches join the real queue and
+    // auto-advance like any other queued job. While idle, the first
+    // launch preloads the setup view and still waits for Start.
+    let running = app
+        .try_state::<AppState>()
+        .and_then(|state| state.queue.lock().ok().map(|queue| queue.is_running()))
+        .unwrap_or(false);
+    if running {
+        enqueue_launch(app, job);
+        let _ = app.emit("app-notice", "Explorer job added to the queue.");
+    } else {
+        push_launch_inbox(app, job, false);
     }
-    let _ = app.emit("launch-job-available", ());
 }
+
+fn init_storage(app: &AppHandle) {
+    let Ok(dir) = app.path().app_data_dir() else {
+        eprintln!("MangCopy: could not resolve the app data directory");
+        return;
+    };
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        eprintln!(
+            "MangCopy: could not create {} ({error}); settings/history will not persist",
+            dir.display()
+        );
+    }
+    let paths = StoragePaths::in_dir(&dir);
+    let settings = storage::load_settings(&paths.settings);
+    let history = storage::load_history(&paths.history);
+    let state = app.state::<AppState>();
+    if let Ok(mut current) = state.settings.lock() {
+        *current = settings.clone();
+    }
+    if let Ok(mut current) = state.history.lock() {
+        *current = history;
+    }
+    if let Ok(mut current) = state.storage_paths.lock() {
+        *current = Some(paths);
+    }
+    let _ = app.emit("settings-changed", settings);
+    emit_history(app);
+}
+
+#[cfg(windows)]
+fn create_tray(app: &AppHandle, visible: bool) -> Result<(), Box<dyn std::error::Error>> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let show = MenuItem::with_id(app, "show", "Show MangCopy", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let mut builder = TrayIconBuilder::with_id("main")
+        .tooltip("MangCopy")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => focus_main_window(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                focus_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    let tray = builder.build(app)?;
+    tray.set_visible(visible)?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn create_tray(_app: &AppHandle, _visible: bool) -> Result<(), Box<dyn std::error::Error>> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn update_tray_visibility(app: &AppHandle, visible: bool) {
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_visible(visible);
+    }
+}
+
+#[cfg(not(windows))]
+fn update_tray_visibility(_app: &AppHandle, _visible: bool) {}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -523,8 +1059,42 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(state)
+        .setup(|app| {
+            init_storage(app.handle());
+            let close_to_tray = current_settings(app.handle()).close_to_tray;
+            if let Err(error) = create_tray(app.handle(), close_to_tray) {
+                eprintln!("MangCopy: could not create the tray icon: {error}");
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                // Close-to-tray is Windows-only (the tray icon is only
+                // built there); elsewhere closing always quits.
+                #[cfg(windows)]
+                {
+                    let app = window.app_handle();
+                    if current_settings(app).close_to_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = api;
+                    let _ = window;
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             start_job_cmd,
+            enqueue_job_cmd,
+            enqueue_launch_cmd,
+            get_queue,
+            start_queue_cmd,
+            set_queue_paused_cmd,
+            remove_queue_job_cmd,
+            clear_queue_cmd,
             pause_job,
             resume_job,
             cancel_job,
@@ -533,6 +1103,11 @@ pub fn run() {
             stat_paths,
             open_destination,
             take_next_launch,
+            get_settings,
+            update_settings,
+            get_history,
+            remove_history_entry,
+            clear_history,
             shell_integration_status,
             set_shell_integration
         ])

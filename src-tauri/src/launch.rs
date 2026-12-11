@@ -14,13 +14,13 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// A job description handed to the frontend for preloading. Fields are
 /// optional because a context-menu invocation may know only the sources,
 /// while a background "Paste with MangCopy" invocation knows the
 /// destination and reads the sources from the clipboard.
-#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchJobDto {
     pub sources: Vec<String>,
@@ -29,6 +29,11 @@ pub struct LaunchJobDto {
     pub operation: Option<String>,
     pub paste: bool,
     pub error: Option<String>,
+    /// Set when an incomplete queued launch reaches the front of the
+    /// queue: the frontend should load it into setup even if other
+    /// jobs are still waiting behind it.
+    #[serde(default)]
+    pub queue_front: bool,
 }
 
 impl LaunchJobDto {

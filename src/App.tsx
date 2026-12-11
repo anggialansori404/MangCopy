@@ -2,27 +2,51 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import ConflictDialog from "./components/ConflictDialog";
+import HistoryView from "./components/HistoryView";
+import QueueView from "./components/QueueView";
+import SettingsView from "./components/SettingsView";
 import {
   cancelJob,
+  clearHistory,
+  clearQueue,
+  enqueueJob,
+  enqueueLaunch,
+  getHistory,
+  getQueue,
+  getSettings,
+  onAppError,
+  onAppNotice,
+  onHistoryChanged,
   onJobEvent,
   onLaunchJobAvailable,
+  onQueueChanged,
+  onSettingsChanged,
   openDestination,
   pauseJob,
-  planFiles,
+  removeHistoryEntry,
+  removeQueueJob,
   resolveConflict,
   resumeJob,
+  setQueuePaused,
   setShellIntegration,
   shellIntegrationStatus,
   startJob,
+  startQueue,
   statPaths,
   takeNextLaunch,
+  updateSettings,
   type ConflictDecision,
   type ConflictEvent,
   type ConflictPolicy,
+  type HistoryEntry,
   type JobEvent,
   type JobReport,
+  type JobRequest,
   type LaunchJob,
   type Operation,
+  type QueueSnapshot,
+  type QueuedJob,
+  type Settings,
   type ShellIntegrationStatus,
   type SourceInfo,
   type VerifyMode,
@@ -30,6 +54,23 @@ import {
 import { baseName, formatDuration, humanBytes, humanSpeed, parentDir } from "./lib/format";
 
 type Phase = "setup" | "running" | "done";
+type View = "copy" | "queue" | "history" | "settings";
+
+const DEFAULT_SETTINGS: Settings = {
+  defaultVerifyMode: "none",
+  defaultConflictPolicy: "ask",
+  theme: "system",
+  queueAutoAdvance: true,
+  completionSound: false,
+  closeToTray: false,
+};
+
+const EMPTY_QUEUE: QueueSnapshot = {
+  running: null,
+  waiting: [],
+  queueRunning: false,
+  queuePaused: false,
+};
 type RowStatus =
   | "pending"
   | "copying"
@@ -66,14 +107,14 @@ const STATUS_ICON: Record<RowStatus, string> = {
   cancelled: "bi-slash-circle",
 };
 
-function initialTheme(): "light" | "dark" {
-  const saved = localStorage.getItem("mangcopy-theme");
-  if (saved === "light" || saved === "dark") return saved;
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-}
-
 export default function App() {
-  const [theme, setTheme] = useState<"light" | "dark">(initialTheme);
+  const [view, setView] = useState<View>("copy");
+  const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
+  const [systemDark, setSystemDark] = useState(
+    () => window.matchMedia("(prefers-color-scheme: dark)").matches,
+  );
+  const [queue, setQueue] = useState<QueueSnapshot>(EMPTY_QUEUE);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [phase, setPhase] = useState<Phase>("setup");
   const [sources, setSources] = useState<SourceInfo[]>([]);
   const [destination, setDestination] = useState("");
@@ -95,26 +136,53 @@ export default function App() {
   const [dragOver, setDragOver] = useState(false);
   const [speed, setSpeed] = useState(0);
   const [elapsed, setElapsed] = useState(0);
-  const [pendingJob, setPendingJob] = useState<LaunchJob | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
   const [shellStatus, setShellStatus] = useState<ShellIntegrationStatus | null>(null);
   const [shellBusy, setShellBusy] = useState(false);
 
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
-  const pendingRef = useRef<LaunchJob | null>(null);
-  pendingRef.current = pendingJob;
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
+  const sourcesRef = useRef<SourceInfo[]>([]);
+  const destinationRef = useRef("");
   const drainingRef = useRef(false);
   const drainAgainRef = useRef(false);
   const samplesRef = useRef<{ t: number; bytes: number }[]>([]);
   const speedRef = useRef(0);
   const startedAtRef = useRef(0);
 
+  const effectiveTheme =
+    settings.theme === "system" ? (systemDark ? "dark" : "light") : settings.theme;
+
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem("mangcopy-theme", theme);
-  }, [theme]);
+    document.documentElement.dataset.theme = effectiveTheme;
+  }, [effectiveTheme]);
+
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (event: MediaQueryListEvent) => setSystemDark(event.matches);
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!event.ctrlKey || event.altKey || event.metaKey) return;
+      const views: View[] = ["copy", "queue", "history", "settings"];
+      const index = Number(event.key) - 1;
+      if (index >= 0 && index < views.length) {
+        event.preventDefault();
+        setView(views[index]);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const updateRow = useCallback((source: string, patch: Partial<FileRow>) => {
     setRows((prev) => {
@@ -131,56 +199,83 @@ export default function App() {
     });
   }, []);
 
-  const loadLaunch = useCallback(async (job: LaunchJob, noticeText?: string) => {
-    setRows([]);
-    setReport(null);
-    setConflict(null);
-    setPaused(false);
-    if (job.operation) setOperation(job.operation);
-    if (job.destinationDir) setDestination(job.destinationDir);
-    setError(job.error);
-    setNotice(
-      noticeText ??
-        (job.sources.length > 0 || job.destinationDir
-          ? "Job loaded from Explorer — review it and press Start."
-          : null),
-    );
-    setPhase("setup");
-    phaseRef.current = "setup";
-    // Clear immediately so Start can never fire with the previous
-    // job's sources while the new ones are being stat'ed.
-    setSources([]);
-    if (job.sources.length > 0) {
-      try {
-        setSources(await statPaths(job.sources));
-      } catch (e) {
-        setError(String(e));
-      }
-    }
+  const applyDefaults = useCallback((next: Settings) => {
+    setVerifyMode(next.defaultVerifyMode);
+    setConflictPolicy(next.defaultConflictPolicy);
   }, []);
+
+  const loadLaunch = useCallback(
+    async (job: LaunchJob, noticeText?: string) => {
+      setRows([]);
+      setReport(null);
+      setConflict(null);
+      setPaused(false);
+      setOperation(job.operation ?? "copy");
+      applyDefaults(settingsRef.current);
+      const nextDestination = job.destinationDir ?? "";
+      setDestination(nextDestination);
+      destinationRef.current = nextDestination;
+      setError(job.error);
+      setNotice(
+        noticeText ??
+          (job.sources.length > 0 || job.destinationDir
+            ? "Job loaded from Explorer — review it and press Start."
+            : null),
+      );
+      setView("copy");
+      setPhase("setup");
+      phaseRef.current = "setup";
+      // Clear immediately so Start can never fire with the previous
+      // job's sources while the new ones are being stat'ed.
+      setSources([]);
+      sourcesRef.current = [];
+      if (job.sources.length > 0) {
+        try {
+          const infos = await statPaths(job.sources);
+          sourcesRef.current = infos;
+          setSources(infos);
+        } catch (e) {
+          setError(String(e));
+        }
+      }
+    },
+    [applyDefaults],
+  );
 
   const drainLaunchQueue = useCallback(async () => {
     if (drainingRef.current) {
       drainAgainRef.current = true;
       return;
     }
-    if (pendingRef.current) return;
     drainingRef.current = true;
     try {
-      const job = await takeNextLaunch();
-      if (!job) return;
-      if (phaseRef.current === "running") {
-        pendingRef.current = job;
-        setPendingJob(job);
-        return;
-      }
-      await loadLaunch(job);
-      // One more may already be queued behind it; hold it as the
-      // visible pending job instead of dropping it.
-      const next = await takeNextLaunch();
-      if (next) {
-        pendingRef.current = next;
-        setPendingJob(next);
+      for (;;) {
+        const job = await takeNextLaunch();
+        if (!job) break;
+        // A retained destination alone does not block an Explorer
+        // launch; selected sources are the work worth protecting.
+        const setupOccupied = sourcesRef.current.length > 0;
+        const canLoad =
+          phaseRef.current !== "running" &&
+          ((job.queueFront && !setupOccupied) ||
+            (phaseRef.current === "setup" &&
+              !setupOccupied &&
+              queueRef.current.waiting.length === 0) ||
+            (phaseRef.current === "done" && queueRef.current.waiting.length === 0));
+        if (canLoad) {
+          await loadLaunch(job);
+        } else {
+          // Busy, setup already holds a job, or older jobs are waiting:
+          // this launch joins the real queue instead of replacing work.
+          const snapshot = await enqueueLaunch(job);
+          queueRef.current = snapshot;
+          setQueue(snapshot);
+          setNotice(
+            phaseRef.current === "running"
+              ? "Explorer job added to the queue."
+              : "Explorer job queued behind the current setup.",
+          );
+        }
       }
     } catch (e) {
       setError(String(e));
@@ -211,7 +306,53 @@ export default function App() {
 
   useEffect(() => {
     void refreshShellStatus();
-  }, [refreshShellStatus]);
+    void getQueue()
+      .then((snapshot) => {
+        queueRef.current = snapshot;
+        setQueue(snapshot);
+      })
+      .catch((e) => setError(String(e)));
+    void getHistory().then(setHistory).catch((e) => setError(String(e)));
+    void (async () => {
+      try {
+        const loaded = await getSettings();
+        const legacyTheme = localStorage.getItem("mangcopy-theme");
+        if (legacyTheme === "light" || legacyTheme === "dark") {
+          // Phase 2/4 stored the theme in localStorage; migrate that
+          // explicit choice into settings.json exactly once.
+          const migrated = { ...loaded, theme: legacyTheme } as Settings;
+          settingsRef.current = migrated;
+          setSettings(migrated);
+          applyDefaults(migrated);
+          await updateSettings(migrated);
+          localStorage.removeItem("mangcopy-theme");
+        } else {
+          settingsRef.current = loaded;
+          setSettings(loaded);
+          applyDefaults(loaded);
+        }
+      } catch (e) {
+        setError(String(e));
+      }
+    })();
+
+    const unlisteners = [
+      onQueueChanged((snapshot) => {
+        queueRef.current = snapshot;
+        setQueue(snapshot);
+      }),
+      onHistoryChanged(setHistory),
+      onSettingsChanged((next) => {
+        settingsRef.current = next;
+        setSettings(next);
+      }),
+      onAppError(setError),
+      onAppNotice(setNotice),
+    ];
+    return () => {
+      for (const unlisten of unlisteners) void unlisten.then((fn) => fn());
+    };
+  }, [refreshShellStatus, applyDefaults]);
 
   const toggleShellIntegration = async (enabled: boolean) => {
     setShellBusy(true);
@@ -230,12 +371,64 @@ export default function App() {
     }
   };
 
+  const changeSettings = async (next: Settings) => {
+    settingsRef.current = next;
+    setSettings(next);
+    if (phaseRef.current === "setup") applyDefaults(next);
+    try {
+      const saved = await updateSettings(next);
+      settingsRef.current = saved;
+      setSettings(saved);
+    } catch (e) {
+      setError(String(e));
+      void getSettings().then((loaded) => {
+        settingsRef.current = loaded;
+        setSettings(loaded);
+      });
+    }
+  };
+
   const handleEvent = useCallback(
     (event: JobEvent) => {
       switch (event.type) {
-        case "jobStarted":
-          setProgress((p) => ({ ...p, bytesTotal: event.totalBytes }));
+        case "jobStarted": {
+          const request = event.job.request;
+          if (request) {
+            setOperation(request.operation);
+            setVerifyMode(request.verifyMode);
+            setConflictPolicy(request.conflictPolicy);
+            setDestination(request.destinationDir);
+            destinationRef.current = request.destinationDir;
+          }
+          setRows(
+            event.plannedFiles.map((file) => ({
+              source: file.source,
+              destination: file.destination,
+              size: file.size,
+              status: "pending" as RowStatus,
+              verified: null,
+              note: null,
+            })),
+          );
+          setProgress({
+            bytesDone: 0,
+            bytesTotal: event.totalBytes,
+            currentFile: null,
+            fileBytesDone: 0,
+            fileBytesTotal: 0,
+          });
+          samplesRef.current = [];
+          speedRef.current = 0;
+          setSpeed(0);
+          setElapsed(0);
+          setPaused(false);
+          setReport(null);
+          setConflict(null);
+          startedAtRef.current = Date.now();
+          setPhase("running");
+          phaseRef.current = "running";
           break;
+        }
         case "fileStarted":
           updateRow(event.source, {
             status: "copying",
@@ -291,22 +484,13 @@ export default function App() {
           setReport(event.report);
           setConflict(null);
           setPaused(false);
-          setPhase("done");
-          phaseRef.current = "done";
-          if (pendingRef.current) {
-            const next = pendingRef.current;
-            pendingRef.current = null;
-            setPendingJob(null);
-            const copied = event.report.outcomes.filter(
-              (o) => o.status === "copied" || o.status === "moved",
-            ).length;
-            const failed = event.report.outcomes.filter(
-              (o) => o.status === "failed",
-            ).length;
-            void loadLaunch(
-              next,
-              `Previous job finished (${copied} done, ${failed} failed) — next job loaded. Press Start when ready.`,
-            ).then(() => drainLaunchQueue());
+          if (event.willAdvance) {
+            // The next queued job is about to start; stay in the
+            // running view. This job's result is in History.
+            setNotice("Job finished — starting the next queued job.");
+          } else {
+            setPhase("done");
+            phaseRef.current = "done";
           }
           // Finalize rows from the authoritative report (covers cancelled
           // and never-started files the event stream may not have touched).
@@ -339,7 +523,7 @@ export default function App() {
         }
       }
     },
-    [updateRow, loadLaunch, drainLaunchQueue],
+    [updateRow],
   );
 
   useEffect(() => {
@@ -361,10 +545,13 @@ export default function App() {
     if (paths.length === 0) return;
     try {
       const infos = await statPaths(paths);
-      setSources((prev) => {
-        const known = new Set(prev.map((s) => s.path));
-        return [...prev, ...infos.filter((i) => !known.has(i.path))];
-      });
+      const known = new Set(sourcesRef.current.map((s) => s.path));
+      const next = [
+        ...sourcesRef.current,
+        ...infos.filter((i) => !known.has(i.path)),
+      ];
+      sourcesRef.current = next;
+      setSources(next);
     } catch (e) {
       setError(String(e));
     }
@@ -374,12 +561,12 @@ export default function App() {
     const unlisten = getCurrentWebview().onDragDropEvent((event) => {
       const payload = event.payload;
       if (payload.type === "enter" || payload.type === "over") {
-        if (phaseRef.current === "setup") setDragOver(true);
+        if (phaseRef.current === "setup" && viewRef.current === "copy") setDragOver(true);
       } else if (payload.type === "leave") {
         setDragOver(false);
       } else if (payload.type === "drop") {
         setDragOver(false);
-        if (phaseRef.current === "setup") void addPaths(payload.paths);
+        if (phaseRef.current === "setup" && viewRef.current === "copy") void addPaths(payload.paths);
       }
     });
     return () => {
@@ -401,49 +588,179 @@ export default function App() {
 
   const pickDestination = async () => {
     const picked = await open({ multiple: false, directory: true });
-    if (typeof picked === "string") setDestination(picked);
+    if (typeof picked === "string") {
+      destinationRef.current = picked;
+      setDestination(picked);
+    }
   };
 
-  const startWith = async (sourcePaths: string[]) => {
+  const totalSourceSize = useMemo(
+    () => sources.reduce((sum, s) => sum + s.size, 0),
+    [sources],
+  );
+
+  const currentRequest = (sourcePaths: string[]): JobRequest => ({
+    sources: sourcePaths,
+    destinationDir: destination,
+    operation,
+    conflictPolicy,
+    verifyMode,
+  });
+
+  const startRequest = async (
+    request: JobRequest,
+    totalSize: number | null,
+    origin: string,
+  ) => {
     setError(null);
+    setNotice(null);
+    setView("copy");
     try {
-      const planned = await planFiles(sourcePaths, destination);
-      setRows(
-        planned.map((f) => ({
-          source: f.source,
-          destination: f.destination,
-          size: f.size,
-          status: "pending" as RowStatus,
-          verified: null,
-          note: null,
-        })),
-      );
-      setProgress({
-        bytesDone: 0,
-        bytesTotal: planned.reduce((sum, f) => sum + f.size, 0),
-        currentFile: null,
-        fileBytesDone: 0,
-        fileBytesTotal: 0,
-      });
-      samplesRef.current = [];
-      speedRef.current = 0;
-      setSpeed(0);
-      setElapsed(0);
-      setPaused(false);
-      setReport(null);
-      setConflict(null);
-      startedAtRef.current = Date.now();
-      setPhase("running");
-      await startJob({
-        sources: sourcePaths,
-        destinationDir: destination,
-        operation,
-        conflictPolicy,
-        verifyMode,
-      });
+      const snapshot = await startJob(request, totalSize, origin);
+      queueRef.current = snapshot;
+      setQueue(snapshot);
+      if (snapshot.running) {
+        setPhase("running");
+        phaseRef.current = "running";
+      } else if (snapshot.waiting.length > 0) {
+        setNotice("Job queued. Start the queue when you are ready.");
+      }
     } catch (e) {
       setError(String(e));
-      setPhase("setup");
+      if (phaseRef.current !== "running") setPhase("setup");
+    }
+  };
+
+  const startWith = async (sourcePaths: string[], origin = "setup") => {
+    const totalSize =
+      origin === "setup" ? sources.reduce((sum, s) => sum + s.size, 0) : null;
+    await startRequest(currentRequest(sourcePaths), totalSize, origin);
+  };
+
+  const addCurrentToQueue = async () => {
+    setError(null);
+    try {
+      const snapshot = await enqueueJob(
+        currentRequest(sources.map((s) => s.path)),
+        totalSourceSize,
+        "setup",
+      );
+      queueRef.current = snapshot;
+      setQueue(snapshot);
+      sourcesRef.current = [];
+      setSources([]);
+      setNotice(
+        snapshot.running
+          ? "Job added to the queue."
+          : "Job added to the queue. Press Start queue when you are ready.",
+      );
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleStartQueue = async () => {
+    setError(null);
+    try {
+      const snapshot = await startQueue();
+      queueRef.current = snapshot;
+      setQueue(snapshot);
+      if (snapshot.running) {
+        setView("copy");
+        setPhase("running");
+        phaseRef.current = "running";
+      }
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleToggleQueuePaused = async () => {
+    try {
+      const snapshot = await setQueuePaused(!queue.queuePaused);
+      queueRef.current = snapshot;
+      setQueue(snapshot);
+      if (snapshot.running && !snapshot.queuePaused) setView("copy");
+      setNotice(
+        snapshot.queuePaused
+          ? "Queue paused — the current job will finish, then wait."
+          : "Queue resumed.",
+      );
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleLoadNeedsSetup = async (job: QueuedJob) => {
+    if (!job.launch) return;
+    try {
+      const snapshot = await removeQueueJob(job.id);
+      queueRef.current = snapshot;
+      setQueue(snapshot);
+      await loadLaunch(job.launch);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const historyRequest = (entry: HistoryEntry): JobRequest => ({
+    sources: entry.sources,
+    destinationDir: entry.destinationDir,
+    operation: entry.operation,
+    conflictPolicy: entry.conflictPolicy,
+    verifyMode: entry.verifyMode,
+  });
+
+  const handleHistoryRerun = async (entry: HistoryEntry) => {
+    if (queueRef.current.running) {
+      try {
+        const snapshot = await enqueueJob(historyRequest(entry), entry.totalBytes, "history");
+        queueRef.current = snapshot;
+        setQueue(snapshot);
+        setNotice("History job added to the queue.");
+        setView("queue");
+      } catch (e) {
+        setError(String(e));
+      }
+      return;
+    }
+    setRows([]);
+    setReport(null);
+    setConflict(null);
+    setPaused(false);
+    setOperation(entry.operation);
+    setVerifyMode(entry.verifyMode);
+    setConflictPolicy(entry.conflictPolicy);
+    destinationRef.current = entry.destinationDir;
+    setDestination(entry.destinationDir);
+    setError(null);
+    setNotice("History job loaded — review it and press Start.");
+    setView("copy");
+    setPhase("setup");
+    phaseRef.current = "setup";
+    sourcesRef.current = [];
+    setSources([]);
+    try {
+      const infos = await statPaths(entry.sources);
+      sourcesRef.current = infos;
+      setSources(infos);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const handleHistoryQueue = async (entry: HistoryEntry) => {
+    try {
+      const snapshot = await enqueueJob(historyRequest(entry), entry.totalBytes, "history");
+      queueRef.current = snapshot;
+      setQueue(snapshot);
+      setNotice(
+        snapshot.running
+          ? "History job added to the queue."
+          : "History job queued. Press Start queue when you are ready.",
+      );
+    } catch (e) {
+      setError(String(e));
     }
   };
 
@@ -459,16 +776,16 @@ export default function App() {
 
   const reset = () => {
     setPhase("setup");
+    phaseRef.current = "setup";
+    sourcesRef.current = [];
     setSources([]);
     setRows([]);
     setReport(null);
     setError(null);
+    setNotice(null);
+    applyDefaults(settingsRef.current);
   };
 
-  const totalSourceSize = useMemo(
-    () => sources.reduce((sum, s) => sum + s.size, 0),
-    [sources],
-  );
   const pct =
     progress.bytesTotal > 0
       ? Math.min(100, (progress.bytesDone / progress.bytesTotal) * 100)
@@ -495,63 +812,55 @@ export default function App() {
         </div>
         <div className="header-actions">
           <button
-            className={`icon-btn${settingsOpen ? " active" : ""}`}
-            title="Settings"
-            aria-expanded={settingsOpen}
-            onClick={() => {
-              setSettingsOpen((open) => !open);
-              void refreshShellStatus();
-            }}
-          >
-            <i className="bi bi-gear" aria-hidden />
-          </button>
-          <button
             className="icon-btn"
-            title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+            title={
+              effectiveTheme === "dark" ? "Switch to light theme" : "Switch to dark theme"
+            }
+            onClick={() =>
+              void changeSettings({
+                ...settingsRef.current,
+                theme: effectiveTheme === "dark" ? "light" : "dark",
+              })
+            }
           >
-            <i className={theme === "dark" ? "bi bi-sun" : "bi bi-moon-stars"} aria-hidden />
+            <i
+              className={effectiveTheme === "dark" ? "bi bi-sun" : "bi bi-moon-stars"}
+              aria-hidden
+            />
           </button>
         </div>
       </header>
 
-      {settingsOpen && (
-        <section className="settings-popover" aria-label="Settings">
-          <div className="settings-title">Settings</div>
-          <div className="settings-row">
-            <div className="settings-text">
-              <div className="settings-label">Explorer context menu</div>
-              <div className="settings-desc">
-                Adds “Copy/Move with MangCopy…” to files and folders and
-                “Paste with MangCopy” to folder backgrounds. Registered
-                for your user account only; no administrator rights needed.
-              </div>
-              <div className="settings-desc">
-                On Windows 11 the entries appear under “Show more options”.
-              </div>
-              {shellStatus?.message && (
-                <div className="settings-message">{shellStatus.message}</div>
-              )}
-              {shellStatus?.dllPath && (
-                <div className="settings-path" title={shellStatus.dllPath}>
-                  {shellStatus.dllPath}
-                </div>
-              )}
-            </div>
-            <label className="switch" title="Explorer context menu">
-              <input
-                type="checkbox"
-                checked={shellStatus?.enabled ?? false}
-                disabled={!shellStatus?.supported || shellBusy}
-                onChange={(e) => void toggleShellIntegration(e.target.checked)}
-              />
-              <span className="switch-track" aria-hidden>
-                <span className="switch-knob" />
-              </span>
-            </label>
-          </div>
-        </section>
-      )}
+      <nav className="app-nav" aria-label="MangCopy views">
+        {(
+          [
+            ["copy", "bi-copy", "Copy"],
+            ["queue", "bi-list-ol", "Queue"],
+            ["history", "bi-clock-history", "History"],
+            ["settings", "bi-gear", "Settings"],
+          ] as [View, string, string][]
+        ).map(([target, icon, label], index) => (
+          <button
+            key={target}
+            className={`nav-tab${view === target ? " active" : ""}`}
+            onClick={() => {
+              setView(target);
+              if (target === "settings") void refreshShellStatus();
+            }}
+            title={`${label} (Ctrl+${index + 1})`}
+            aria-current={view === target ? "page" : undefined}
+          >
+            <i className={`bi ${icon}`} aria-hidden />
+            {label}
+            {target === "queue" && queue.waiting.length > 0 && (
+              <span className="nav-badge tnum">{queue.waiting.length}</span>
+            )}
+            {target === "copy" && phase === "running" && (
+              <span className="nav-running-dot" aria-label="Job running" />
+            )}
+          </button>
+        ))}
+      </nav>
 
       <main className="app-main">
         {error && (
@@ -571,29 +880,23 @@ export default function App() {
           </div>
         )}
 
-        {pendingJob && (
+        {view === "copy" && queue.waiting.length > 0 && phase !== "running" && (
           <div className="pending-banner" role="status">
-            <i className="bi bi-hourglass-split" aria-hidden />
+            <i className="bi bi-list-ol" aria-hidden />
             <span>
-              Next job queued: {pendingJob.operation ?? "copy"}{" "}
-              {pendingJob.sources.length} item{pendingJob.sources.length === 1 ? "" : "s"}
-              {pendingJob.destinationDir ? ` to ${pendingJob.destinationDir}` : ""}. It will
-              load after the current job.
+              {queue.waiting.length} job{queue.waiting.length === 1 ? "" : "s"} waiting in
+              the queue.
             </span>
-            <button
-              className="btn btn-small"
-              onClick={() => {
-                pendingRef.current = null;
-                setPendingJob(null);
-                void drainLaunchQueue();
-              }}
-            >
-              Discard
+            <button className="btn btn-small" onClick={() => setView("queue")}>
+              View queue
+            </button>
+            <button className="btn btn-small" onClick={() => void handleStartQueue()}>
+              Start queue
             </button>
           </div>
         )}
 
-        {phase === "setup" && (
+        {view === "copy" && phase === "setup" && (
           <>
             <section>
               <div className="section-label">
@@ -630,9 +933,11 @@ export default function App() {
                       <button
                         className="row-remove"
                         title="Remove"
-                        onClick={() =>
-                          setSources((prev) => prev.filter((x) => x.path !== s.path))
-                        }
+                        onClick={() => {
+                          const next = sourcesRef.current.filter((x) => x.path !== s.path);
+                          sourcesRef.current = next;
+                          setSources(next);
+                        }}
                       >
                         <i className="bi bi-x-lg" aria-hidden />
                       </button>
@@ -648,7 +953,13 @@ export default function App() {
                   <i className="bi bi-folder-plus" aria-hidden /> Add folder
                 </button>
                 {sources.length > 0 && (
-                  <button className="btn btn-small" onClick={() => setSources([])}>
+                  <button
+                    className="btn btn-small"
+                    onClick={() => {
+                      sourcesRef.current = [];
+                      setSources([]);
+                    }}
+                  >
                     <i className="bi bi-trash" aria-hidden /> Clear
                   </button>
                 )}
@@ -665,7 +976,10 @@ export default function App() {
                   type="text"
                   placeholder="Choose where the files go…"
                   value={destination}
-                  onChange={(e) => setDestination(e.target.value)}
+                  onChange={(e) => {
+                    destinationRef.current = e.target.value;
+                    setDestination(e.target.value);
+                  }}
                   spellCheck={false}
                 />
                 <button className="btn" onClick={() => void pickDestination()}>
@@ -725,7 +1039,7 @@ export default function App() {
           </>
         )}
 
-        {phase !== "setup" && (
+        {view === "copy" && phase !== "setup" && (
           <>
             {phase === "running" && (
               <section className="panel progress-panel">
@@ -897,26 +1211,97 @@ export default function App() {
             </section>
           </>
         )}
+
+        {view === "queue" && (
+          <QueueView
+            queue={queue}
+            onStartQueue={() => void handleStartQueue()}
+            onTogglePaused={() => void handleToggleQueuePaused()}
+            onRemove={(id) =>
+              void removeQueueJob(id)
+                .then((snapshot) => {
+                  queueRef.current = snapshot;
+                  setQueue(snapshot);
+                })
+                .catch((e) => setError(String(e)))
+            }
+            onClear={() =>
+              void clearQueue()
+                .then((snapshot) => {
+                  queueRef.current = snapshot;
+                  setQueue(snapshot);
+                })
+                .catch((e) => setError(String(e)))
+            }
+            onLoadNeedsSetup={(job) => void handleLoadNeedsSetup(job)}
+          />
+        )}
+
+        {view === "history" && (
+          <HistoryView
+            entries={history}
+            onRerun={(entry) => void handleHistoryRerun(entry)}
+            onQueue={(entry) => void handleHistoryQueue(entry)}
+            onOpenDestination={(entry) =>
+              void openDestination(entry.destinationDir).catch((e) => setError(String(e)))
+            }
+            onRemove={(id) =>
+              void removeHistoryEntry(id).catch((e) => setError(String(e)))
+            }
+            onClear={() => void clearHistory().catch((e) => setError(String(e)))}
+          />
+        )}
+
+        {view === "settings" && (
+          <SettingsView
+            settings={settings}
+            onChange={(next) => void changeSettings(next)}
+            shellStatus={shellStatus}
+            shellBusy={shellBusy}
+            onToggleShell={(enabled) => void toggleShellIntegration(enabled)}
+          />
+        )}
       </main>
 
+      {(view === "copy" || phase === "running") && (
       <footer className="app-footer">
-        {phase === "setup" && (
+        {view === "copy" && phase === "setup" && (
           <>
             <span className="footer-hint">
               {canStart
                 ? `${operation === "move" ? "Move" : "Copy"} ${sources.length} item${
                     sources.length === 1 ? "" : "s"
-                  } (${humanBytes(totalSourceSize)}) to ${destination}`
+                  } (${humanBytes(totalSourceSize)}) to ${destination}${
+                    queue.waiting.length > 0
+                      ? " · Start runs the oldest queued job first"
+                      : ""
+                  }`
                 : "Add sources and choose a destination to begin."}
             </span>
             <div className="footer-actions">
               <button
-                className="btn btn-primary btn-start"
+                className="btn"
                 disabled={!canStart}
-                onClick={() => void startWith(sources.map((s) => s.path))}
+                onClick={() => void addCurrentToQueue()}
               >
-                <i className="bi bi-play-fill" aria-hidden /> Start
+                <i className="bi bi-list-ol" aria-hidden /> Add to queue
               </button>
+              {canStart ? (
+                <button
+                  className="btn btn-primary btn-start"
+                  onClick={() => void startWith(sources.map((s) => s.path))}
+                >
+                  <i className="bi bi-play-fill" aria-hidden /> Start
+                </button>
+              ) : (
+                <button
+                  className="btn btn-primary btn-start"
+                  disabled={queue.waiting.length === 0}
+                  onClick={() => void handleStartQueue()}
+                >
+                  <i className="bi bi-play-fill" aria-hidden /> Start queue
+                </button>
+              )}
             </div>
           </>
         )}
@@ -950,7 +1335,7 @@ export default function App() {
           </>
         )}
 
-        {phase === "done" && (
+        {view === "copy" && phase === "done" && (
           <>
             <span className="footer-hint">
               {failures.length > 0
@@ -961,7 +1346,7 @@ export default function App() {
               {failures.length > 0 && (
                 <button
                   className="btn"
-                  onClick={() => void startWith(failures.map((f) => f.source))}
+                  onClick={() => void startWith(failures.map((f) => f.source), "retry")}
                 >
                   <i className="bi bi-arrow-clockwise" aria-hidden /> Retry failed
                 </button>
@@ -972,6 +1357,11 @@ export default function App() {
               >
                 <i className="bi bi-folder2-open" aria-hidden /> Open destination
               </button>
+              {queue.waiting.length > 0 && (
+                <button className="btn" onClick={() => void handleStartQueue()}>
+                  <i className="bi bi-play-fill" aria-hidden /> Start next in queue
+                </button>
+              )}
               <button className="btn btn-primary" onClick={reset}>
                 <i className="bi bi-plus-lg" aria-hidden /> New job
               </button>
@@ -979,6 +1369,7 @@ export default function App() {
           </>
         )}
       </footer>
+      )}
 
       {conflict && (
         <ConflictDialog
