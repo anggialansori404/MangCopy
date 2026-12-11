@@ -7,16 +7,16 @@ Explorer pain points: a job never aborts because of one locked file, copies
 can pause and resume mid-file, and every copied file can be verified by
 checksum so you *know* the copy is intact.
 
-> **Status: Phase 3 complete (v0.4.0).** Job queue, history, and settings
-> are in, on top of Explorer shell integration (right-click **Copy/Move
-> with MangCopy...** and **Paste with MangCopy**; per-user registration
-> toggle in Settings, no admin needed; on Windows 11 the entries live
-> under "Show more options"). The engine is tested (22/22 integration
-> tests, clippy clean, 5 GiB copy with SHA-256 verification proven).
-> Windows builds run on GitHub Actions — every push to `main` produces a
-> versioned NSIS installer (`MangCopy_<version>_x64-setup.exe`, with Terms
-> & Conditions), a portable `MangCopy-<version>-x64.exe`, and the shell
-> DLL as workflow artifacts. Phase 5 (polish + release) remains.
+> **Status: v0.5.0 — OTA updates.** Settings → Updates checks GitHub
+> Releases, downloads with progress, and installs signed updates in-app.
+> Job queue, history, settings, and Explorer shell integration (right-click
+> **Copy/Move with MangCopy...** and **Paste with MangCopy**; per-user
+> registration toggle, no admin needed; on Windows 11 the entries live
+> under "Show more options") are in. The engine is tested (54 tests,
+> clippy clean, 5 GiB copy with SHA-256 verification proven). Version tags
+> publish a GitHub Release with the versioned NSIS installer
+> (`MangCopy_<version>_x64-setup.exe`, with Terms & Conditions), portable
+> exe, shell DLL, and signed updater bundle. Phase 5 (polish) remains.
 > Full spec: [PLAN.md](PLAN.md).
 
 ## Planned features
