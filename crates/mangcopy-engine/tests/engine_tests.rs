@@ -1,0 +1,434 @@
+use std::fs::{self, File, FileTimes, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant, SystemTime};
+
+use mangcopy_engine::{
+    hash_bytes_crc32, hash_bytes_sha256, hash_file, run_job_blocking, start_job, to_long_path,
+    verify_pair, ConflictPolicy, Event, FileStatus, JobReport, JobSpec, Operation, VerifyMode,
+};
+use tempfile::TempDir;
+
+/// Temp dir on the build disk, not /tmp (which may be a small tmpfs that
+/// cannot hold the pause/cancel test files).
+fn tempdir() -> TempDir {
+    TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
+}
+
+fn write_file(path: &Path, contents: &[u8]) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, contents).unwrap();
+}
+
+/// Write a large file from a repeated 1 MiB pattern block (varied per block
+/// so hashes are meaningful) without holding it all in memory.
+fn write_pattern_file(path: &Path, len: u64) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let mut block = vec![0u8; 1024 * 1024];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    for chunk in block.chunks_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        chunk.copy_from_slice(&state.to_le_bytes()[..chunk.len()]);
+    }
+    let mut file = File::create(path).unwrap();
+    let mut written: u64 = 0;
+    let mut index: u64 = 0;
+    while written < len {
+        block[0] = (index & 0xff) as u8;
+        block[1] = ((index >> 8) & 0xff) as u8;
+        let take = ((len - written) as usize).min(block.len());
+        file.write_all(&block[..take]).unwrap();
+        written += take as u64;
+        index += 1;
+    }
+    file.flush().unwrap();
+}
+
+fn spec(sources: Vec<PathBuf>, dest: &Path) -> JobSpec {
+    JobSpec::new(sources, dest.to_path_buf())
+}
+
+#[test]
+fn copy_single_file_and_directory_tree() {
+    let tmp = tempdir();
+    let src_dir = tmp.path().join("photos");
+    write_file(&src_dir.join("a.txt"), b"alpha");
+    write_file(&src_dir.join("nested/deep/b.txt"), b"beta beta");
+    fs::create_dir_all(src_dir.join("empty-dir")).unwrap();
+    let loose = tmp.path().join("loose.bin");
+    write_file(&loose, &[7u8; 4096]);
+
+    let dest = tmp.path().join("out");
+    let report = run_job_blocking(spec(vec![src_dir, loose], &dest)).unwrap();
+
+    assert!(!report.has_warnings(), "report: {report:?}");
+    assert_eq!(report.succeeded(), 3);
+    assert_eq!(fs::read(dest.join("photos/a.txt")).unwrap(), b"alpha");
+    assert_eq!(
+        fs::read(dest.join("photos/nested/deep/b.txt")).unwrap(),
+        b"beta beta"
+    );
+    assert!(
+        dest.join("photos/empty-dir").is_dir(),
+        "empty dir preserved"
+    );
+    assert_eq!(fs::read(dest.join("loose.bin")).unwrap(), vec![7u8; 4096]);
+}
+
+#[test]
+fn move_within_same_directory_uses_rename() {
+    let tmp = tempdir();
+    let src = tmp.path().join("in/report.txt");
+    write_file(&src, b"quarterly numbers");
+    let dest = tmp.path().join("out");
+
+    let mut job = spec(vec![src.clone()], &dest);
+    job.operation = Operation::Move;
+    let report = run_job_blocking(job).unwrap();
+
+    assert_eq!(report.count(FileStatus::Moved), 1);
+    assert!(!src.exists(), "source gone after move");
+    assert_eq!(
+        fs::read(dest.join("report.txt")).unwrap(),
+        b"quarterly numbers"
+    );
+}
+
+#[test]
+fn move_forced_copy_fallback_verifies_then_deletes_source() {
+    let tmp = tempdir();
+    let src = tmp.path().join("in/data.bin");
+    write_pattern_file(&src, 3 * 1024 * 1024 + 123);
+    let source_hash = hash_file(&src, VerifyMode::Sha256).unwrap();
+    let dest = tmp.path().join("out");
+
+    let mut job = spec(vec![src.clone()], &dest);
+    job.operation = Operation::Move;
+    job.force_move_copy = true; // simulate cross-volume
+    job.verify_mode = VerifyMode::Sha256;
+    let report = run_job_blocking(job).unwrap();
+
+    assert_eq!(report.count(FileStatus::Moved), 1);
+    assert_eq!(report.outcomes[0].verified, Some(true));
+    assert!(!src.exists(), "source deleted after verified copy");
+    assert_eq!(
+        hash_file(&dest.join("data.bin"), VerifyMode::Sha256).unwrap(),
+        source_hash
+    );
+}
+
+#[test]
+fn conflict_policies() {
+    // Overwrite
+    let tmp = tempdir();
+    let src = tmp.path().join("in/file.txt");
+    write_file(&src, b"new content");
+    let dest = tmp.path().join("out");
+    write_file(&dest.join("file.txt"), b"old content, longer");
+    let mut job = spec(vec![src.clone()], &dest);
+    job.conflict_policy = ConflictPolicy::Overwrite;
+    let report = run_job_blocking(job).unwrap();
+    assert_eq!(report.count(FileStatus::Copied), 1);
+    assert_eq!(fs::read(dest.join("file.txt")).unwrap(), b"new content");
+
+    // Skip
+    let tmp = tempdir();
+    let src = tmp.path().join("in/file.txt");
+    write_file(&src, b"new content");
+    let dest = tmp.path().join("out");
+    write_file(&dest.join("file.txt"), b"old content");
+    let mut job = spec(vec![src.clone()], &dest);
+    job.conflict_policy = ConflictPolicy::Skip;
+    let report = run_job_blocking(job).unwrap();
+    assert_eq!(report.count(FileStatus::Skipped), 1);
+    assert!(report.has_warnings());
+    assert_eq!(fs::read(dest.join("file.txt")).unwrap(), b"old content");
+
+    // Rename (keep both)
+    let tmp = tempdir();
+    let src = tmp.path().join("in/file.txt");
+    write_file(&src, b"new content");
+    let dest = tmp.path().join("out");
+    write_file(&dest.join("file.txt"), b"old content");
+    write_file(&dest.join("file (1).txt"), b"older still");
+    let mut job = spec(vec![src.clone()], &dest);
+    job.conflict_policy = ConflictPolicy::Rename;
+    let report = run_job_blocking(job).unwrap();
+    assert_eq!(report.count(FileStatus::Copied), 1);
+    assert_eq!(fs::read(dest.join("file.txt")).unwrap(), b"old content");
+    assert_eq!(fs::read(dest.join("file (2).txt")).unwrap(), b"new content");
+}
+
+#[test]
+fn missing_source_is_skipped_and_job_continues() {
+    let tmp = tempdir();
+    let good1 = tmp.path().join("in/good1.txt");
+    let good2 = tmp.path().join("in/good2.txt");
+    write_file(&good1, b"one");
+    write_file(&good2, b"two");
+    let missing = tmp.path().join("in/does-not-exist.txt");
+    let dest = tmp.path().join("out");
+
+    let report = run_job_blocking(spec(vec![good1, missing.clone(), good2], &dest)).unwrap();
+
+    assert_eq!(report.succeeded(), 2);
+    assert_eq!(report.count(FileStatus::Failed), 1);
+    assert!(report.has_warnings());
+    assert_eq!(report.failures().len(), 1);
+    assert_eq!(report.failures()[0].source, missing);
+    assert!(dest.join("good1.txt").exists());
+    assert!(dest.join("good2.txt").exists());
+}
+
+#[test]
+fn destination_blocked_by_directory_fails_only_that_file() {
+    let tmp = tempdir();
+    let blocked = tmp.path().join("in/blocked.txt");
+    let fine = tmp.path().join("in/fine.txt");
+    write_file(&blocked, b"blocked");
+    write_file(&fine, b"fine");
+    let dest = tmp.path().join("out");
+    fs::create_dir_all(dest.join("blocked.txt")).unwrap();
+
+    let report = run_job_blocking(spec(vec![blocked, fine], &dest)).unwrap();
+
+    assert_eq!(report.succeeded(), 1);
+    assert_eq!(report.count(FileStatus::Failed), 1);
+    assert_eq!(fs::read(dest.join("fine.txt")).unwrap(), b"fine");
+}
+
+#[test]
+fn copying_file_onto_itself_is_skipped() {
+    let tmp = tempdir();
+    let src = tmp.path().join("file.txt");
+    write_file(&src, b"precious");
+    let report = run_job_blocking(spec(vec![src.clone()], tmp.path())).unwrap();
+    assert_eq!(report.count(FileStatus::Skipped), 1);
+    assert_eq!(fs::read(&src).unwrap(), b"precious");
+}
+
+#[test]
+fn copying_directory_into_itself_is_rejected() {
+    let tmp = tempdir();
+    let src_dir = tmp.path().join("tree");
+    write_file(&src_dir.join("a.txt"), b"alpha");
+    let dest_inside = src_dir.join("backup");
+    let report = run_job_blocking(spec(vec![src_dir], &dest_inside)).unwrap();
+    assert_eq!(report.count(FileStatus::Failed), 1);
+    assert!(report.has_warnings());
+}
+
+fn drain_events(events: &Receiver<Event>, window: Duration) -> (u64, Option<JobReport>) {
+    let deadline = Instant::now() + window;
+    let mut max_done = 0u64;
+    let mut finished = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match events.recv_timeout(remaining) {
+            Ok(Event::Progress { bytes_done, .. }) => {
+                max_done = max_done.max(bytes_done);
+            }
+            Ok(Event::JobFinished { report }) => {
+                finished = Some(report);
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    (max_done, finished)
+}
+
+fn wait_for_progress(events: &Receiver<Event>, at_least: u64) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for progress");
+        match events.recv_timeout(remaining) {
+            Ok(Event::Progress { bytes_done, .. }) if bytes_done >= at_least => {
+                return bytes_done;
+            }
+            Ok(Event::JobFinished { .. }) => {
+                panic!("job finished before reaching {at_least} bytes of progress");
+            }
+            Ok(_) => {}
+            Err(e) => panic!("event channel closed early: {e}"),
+        }
+    }
+}
+
+#[test]
+fn pause_resume_mid_file() {
+    let tmp = tempdir();
+    let src = tmp.path().join("in/big.bin");
+    let size = 384 * 1024 * 1024u64;
+    write_pattern_file(&src, size);
+    let dest = tmp.path().join("out");
+
+    let mut job = spec(vec![src.clone()], &dest);
+    job.buffer_size = 8 * 1024; // small chunks so the copy is observable
+    job.verify_mode = VerifyMode::Crc32;
+    let running = start_job(job);
+
+    wait_for_progress(&running.events, 8 * 1024 * 1024);
+    running.control.pause();
+    // Let any in-flight chunk settle, then confirm progress is frozen.
+    let (settled, finished) = drain_events(&running.events, Duration::from_millis(400));
+    assert!(finished.is_none(), "job must not finish while paused");
+    let (later, finished) = drain_events(&running.events, Duration::from_millis(600));
+    assert!(finished.is_none(), "job must not finish while paused");
+    assert_eq!(
+        settled, later,
+        "bytes_done must not advance while paused ({settled} -> {later})"
+    );
+
+    running.control.resume();
+    let (_, finished) = drain_events(&running.events, Duration::from_secs(120));
+    let report = finished.expect("job should finish after resume");
+    let joined = running.join().unwrap();
+
+    assert_eq!(report.count(FileStatus::Copied), 1);
+    assert_eq!(joined.outcomes[0].verified, Some(true));
+    assert_eq!(
+        hash_file(&src, VerifyMode::Crc32).unwrap(),
+        hash_file(&dest.join("big.bin"), VerifyMode::Crc32).unwrap()
+    );
+}
+
+#[test]
+fn cancel_mid_file_removes_partial_destination() {
+    let tmp = tempdir();
+    let src = tmp.path().join("in/big.bin");
+    write_pattern_file(&src, 384 * 1024 * 1024);
+    let dest = tmp.path().join("out");
+
+    let mut job = spec(vec![src.clone()], &dest);
+    job.buffer_size = 8 * 1024;
+    let running = start_job(job);
+
+    wait_for_progress(&running.events, 8 * 1024 * 1024);
+    running.control.cancel();
+    let (_, finished) = drain_events(&running.events, Duration::from_secs(60));
+    let report = finished.expect("job should finish after cancel");
+    let joined = running.join().unwrap();
+
+    assert!(report.cancelled);
+    assert!(joined.cancelled);
+    assert_eq!(joined.count(FileStatus::Cancelled), 1);
+    assert!(
+        !dest.join("big.bin").exists(),
+        "partial destination must be removed on cancel"
+    );
+    assert!(src.exists(), "source untouched by cancelled copy");
+}
+
+#[test]
+fn verification_catches_corruption() {
+    for mode in [VerifyMode::Crc32, VerifyMode::Sha256] {
+        let tmp = tempdir();
+        let src = tmp.path().join("in/data.bin");
+        write_pattern_file(&src, 2 * 1024 * 1024 + 17);
+        let dest = tmp.path().join("out");
+
+        let mut job = spec(vec![src.clone()], &dest);
+        job.verify_mode = mode;
+        let report = run_job_blocking(job).unwrap();
+        assert_eq!(report.outcomes[0].verified, Some(true), "mode {mode:?}");
+
+        let copied = dest.join("data.bin");
+        assert!(verify_pair(&src, &copied, mode).unwrap().matches);
+
+        // Flip one byte in the copy; verify-only mode must catch it.
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&copied)
+            .unwrap();
+        file.seek(SeekFrom::Start(12345)).unwrap();
+        let mut byte = [0u8; 1];
+        file.read_exact(&mut byte).unwrap();
+        file.seek(SeekFrom::Start(12345)).unwrap();
+        file.write_all(&[byte[0] ^ 0xff]).unwrap();
+        drop(file);
+
+        let outcome = verify_pair(&src, &copied, mode).unwrap();
+        assert!(!outcome.matches, "mode {mode:?} must detect corruption");
+        assert_ne!(outcome.source_hash, outcome.destination_hash);
+    }
+}
+
+#[test]
+fn checksum_known_answers() {
+    assert_eq!(
+        hash_bytes_sha256(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(hash_bytes_crc32(b"123456789"), "cbf43926");
+}
+
+#[test]
+fn timestamps_are_preserved() {
+    let tmp = tempdir();
+    let src = tmp.path().join("in/old.txt");
+    write_file(&src, b"from the past");
+    let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let file = OpenOptions::new().write(true).open(&src).unwrap();
+    file.set_times(FileTimes::new().set_modified(past)).unwrap();
+    drop(file);
+
+    let dest = tmp.path().join("out");
+    let report = run_job_blocking(spec(vec![src], &dest)).unwrap();
+    assert_eq!(report.succeeded(), 1);
+    let copied_mtime = fs::metadata(dest.join("old.txt"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(copied_mtime, past);
+}
+
+#[test]
+fn long_nested_path_copies() {
+    let tmp = tempdir();
+    let mut deep = tmp.path().join("in");
+    for level in 0..30 {
+        deep = deep.join(format!("level-{level:02}-folder"));
+    }
+    assert!(
+        deep.to_string_lossy().len() > 260,
+        "test path must exceed the classic Windows MAX_PATH: {}",
+        deep.display()
+    );
+    write_file(&deep.join("deep.txt"), b"down here");
+
+    let dest = tmp.path().join("out");
+    let report = run_job_blocking(spec(vec![tmp.path().join("in")], &dest)).unwrap();
+    assert_eq!(report.succeeded(), 1, "report: {report:?}");
+
+    let mut copied = dest.join("in");
+    for level in 0..30 {
+        copied = copied.join(format!("level-{level:02}-folder"));
+    }
+    assert_eq!(fs::read(copied.join("deep.txt")).unwrap(), b"down here");
+}
+
+#[test]
+fn long_path_helper_is_identity_off_windows() {
+    let path = Path::new("/tmp/some/file.txt");
+    #[cfg(not(windows))]
+    assert_eq!(to_long_path(path), path);
+    #[cfg(windows)]
+    assert_eq!(
+        to_long_path(Path::new(r"C:\some\file.txt")),
+        PathBuf::from(r"\\?\C:\some\file.txt")
+    );
+}
