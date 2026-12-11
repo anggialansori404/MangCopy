@@ -10,6 +10,9 @@ import { baseName, formatDuration, humanBytes, humanSpeed, parentDir, shortHash 
 import type { FileRow, Progress } from "../views/CopyView";
 
 export interface ProgressViewProps {
+  /** Job finished: summary mode, file list stays accessible. */
+  finished?: boolean;
+  onNewJob?: () => void;
   expanded: boolean;
   onToggleExpanded: () => void;
   operation: Operation;
@@ -93,7 +96,7 @@ function matchesFilter(row: FileRow, filter: Filter): boolean {
  */
 export default function ProgressView(props: ProgressViewProps) {
   const {
-    expanded, onToggleExpanded, operation, destination, rows, progress, pct, speed, eta,
+    finished, onNewJob, expanded, onToggleExpanded, operation, destination, rows, progress, pct, speed, eta,
     elapsed, paused, conflictWaiting, unattended, verifyEnabled, verifyMode, conflictPolicy,
     parallelSmallFiles, onFinishAction, queue, history, jobLog, onPauseResume, onSkipFile,
     onStop, onToggleUnattended, onToggleVerify, onVerifyModeChange, onOnFinishChange,
@@ -168,8 +171,10 @@ export default function ProgressView(props: ProgressViewProps) {
     <>
       <div className="progress-line">
         <span className="progress-chip">
-          {conflictWaiting
-            ? "Waiting"
+          {finished
+            ? "Done"
+            : conflictWaiting
+              ? "Waiting"
             : paused
               ? "Paused"
               : operation === "move"
@@ -214,25 +219,40 @@ export default function ProgressView(props: ProgressViewProps) {
         />
       </div>
       <div className="progress-controls">
-        <button className="btn progress-btn" onClick={onPauseResume}>
-          {paused ? "Resume" : "Pause"}
-        </button>
-        <button
-          className="btn progress-btn"
-          onClick={onSkipFile}
-          disabled={!currentRow}
-          title="Skip the current file and continue with the next"
-        >
-          Skip file
-        </button>
-        <button className="btn progress-btn" onClick={onStop}>
-          Stop
-        </button>
+        {finished ? (
+          <>
+            <span className="progress-done-summary">
+              Done — {doneCount} / {rows.length} file(s) processed. Expand
+              for the file list and hashes.
+            </span>
+            <button className="btn btn-primary progress-btn" onClick={onNewJob}>
+              New job
+            </button>
+          </>
+        ) : (
+          <>
+            <button className="btn progress-btn" onClick={onPauseResume}>
+              {paused ? "Resume" : "Pause"}
+            </button>
+            <button
+              className="btn progress-btn"
+              onClick={onSkipFile}
+              disabled={!currentRow}
+              title="Skip the current file and continue with the next"
+            >
+              Skip file
+            </button>
+            <button className="btn progress-btn" onClick={onStop}>
+              Stop
+            </button>
+          </>
+        )}
         <span className="progress-controls-spacer" />
         <label className="checkbox-row">
           <input
             type="checkbox"
             checked={unattended}
+            disabled={finished}
             onChange={(e) => onToggleUnattended(e.target.checked)}
           />
           Unattended
@@ -241,6 +261,7 @@ export default function ProgressView(props: ProgressViewProps) {
           <input
             type="checkbox"
             checked={verifyEnabled}
+            disabled={finished}
             onChange={(e) => onToggleVerify(e.target.checked)}
           />
           Verify

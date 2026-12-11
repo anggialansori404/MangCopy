@@ -245,7 +245,7 @@ pub(crate) fn set_verify_enabled_cmd(
 /// regardless of the toggle, so the user can hear what will play.
 #[tauri::command]
 pub(crate) fn test_completion_sound_cmd() {
-    completion_beep();
+    crate::sound::play_completion_sound();
 }
 
 /// Settings "Test notification": fire a test toast so the user can

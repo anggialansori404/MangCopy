@@ -202,19 +202,6 @@ pub(crate) fn record_history(app: &AppHandle, job: &QueuedJob, report: &JobRepor
     let _ = app.emit("history-changed", entries);
 }
 
-#[cfg(windows)]
-pub(crate) fn completion_beep() {
-    // System default beep; respects the user's Windows sound scheme.
-    unsafe {
-        let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(
-            windows::Win32::UI::WindowsAndMessaging::MB_OK,
-        );
-    }
-}
-
-#[cfg(not(windows))]
-pub(crate) fn completion_beep() {}
-
 pub(crate) fn push_launch_inbox(app: &AppHandle, mut job: LaunchJobDto, queue_front: bool) {
     job.queue_front = queue_front;
     if let Some(state) = app.try_state::<AppState>() {
@@ -339,7 +326,7 @@ fn notify_job_finished(app: &AppHandle, job: &QueuedJob, report: &JobReport) {
     let failed = report.count(FileStatus::Failed);
     let succeeded = !report.cancelled && failed == 0;
     if succeeded && settings.completion_sound {
-        completion_beep();
+        crate::sound::play_completion_sound();
     }
     if !settings.completion_notification || report.cancelled {
         return;

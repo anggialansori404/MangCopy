@@ -1238,7 +1238,12 @@ button {
 
 .on-finish-select {
   height: 28px;
-  padding: 2px 7px;
+  padding: 2px 2px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
 }
 
 .progress-compact {
@@ -1313,19 +1318,24 @@ button {
 
 .progress-expanded {
   display: flex;
-  gap: 14px;
+  gap: 0;
   min-height: 0;
   flex: 1;
+  /* Full-bleed like the approved mockup: sidebar panel touches
+     the window edges below the toolbar. */
+  margin: -2px -18px -12px;
 }
 
 .jobs-sidebar {
   flex: none;
-  width: 228px;
+  width: 240px;
   display: flex;
   flex-direction: column;
   gap: 9px;
   overflow-y: auto;
-  padding-right: 2px;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  padding: 14px 10px 12px;
 }
 
 .job-card {
@@ -1383,6 +1393,7 @@ button {
   flex-direction: column;
   gap: 7px;
   min-height: 0;
+  padding: 12px 18px 12px 16px;
 }
 
 .progress-tabs {
@@ -1515,4 +1526,10 @@ button {
 
 .folder-icon {
   color: var(--warn);
+}
+
+.progress-done-summary {
+  font-size: 13px;
+  color: var(--muted, #6e777f);
+  margin-right: 8px;
 }

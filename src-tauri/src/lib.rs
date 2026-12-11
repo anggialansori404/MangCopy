@@ -19,6 +19,7 @@ mod notify;
 mod paste_intercept;
 mod queue;
 mod shell_integration;
+mod sound;
 mod state;
 mod storage;
 mod tray;

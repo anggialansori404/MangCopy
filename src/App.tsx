@@ -18,6 +18,7 @@ import {
 } from "./views/CopyView";
 import HistoryView from "./components/HistoryView";
 import ProgressView from "./components/ProgressView";
+import { phaseForQueueSnapshot, progressVisible as isProgressVisible } from "./lib/phase";
 import QueueView from "./components/QueueView";
 import SettingsView from "./components/SettingsView";
 import {
@@ -361,6 +362,16 @@ export default function App() {
       onQueueChanged((snapshot) => {
         queueRef.current = snapshot;
         setQueue(snapshot);
+        // Catch-all (v0.9.1): whichever path started the job —
+        // Add to queue auto-start, history queue, launch enqueue,
+        // queue resume, auto-advance — a running job always shows
+        // the progress view instead of the old setup UI.
+        if (phaseForQueueSnapshot(snapshot, phaseRef.current) === "running"
+            && phaseRef.current !== "running") {
+          phaseRef.current = "running";
+          setPhase("running");
+          setView("copy");
+        }
       }),
       onHistoryChanged(setHistory),
       onSettingsChanged((next) => {
@@ -451,6 +462,9 @@ export default function App() {
           startedAtRef.current = Date.now();
           setPhase("running");
           phaseRef.current = "running";
+          // Intercept/launch/queue jobs switch to the progress
+          // view even if the user was on Queue/History/Settings.
+          setView("copy");
           break;
         }
         case "fileStarted":
@@ -919,6 +933,10 @@ export default function App() {
     setError(null);
     setNotice(null);
     setView("copy");
+    // Show the progress view immediately, not after the backend
+    // round-trip / first progress event (v0.9.1).
+    setPhase("running");
+    phaseRef.current = "running";
     try {
       const snapshot = await startJob(request, totalSize, origin);
       queueRef.current = snapshot;
@@ -927,11 +945,14 @@ export default function App() {
         setPhase("running");
         phaseRef.current = "running";
       } else if (snapshot.waiting.length > 0) {
+        setPhase("setup");
+        phaseRef.current = "setup";
         setNotice("Job queued. Start the queue when you are ready.");
       }
     } catch (e) {
       setError(String(e));
-      if (phaseRef.current !== "running") setPhase("setup");
+      setPhase("setup");
+      phaseRef.current = "setup";
     }
   };
 
@@ -951,6 +972,11 @@ export default function App() {
       );
       queueRef.current = snapshot;
       setQueue(snapshot);
+      if (snapshot.running) {
+        setPhase("running");
+        phaseRef.current = "running";
+        setView("copy");
+      }
       sourcesRef.current = [];
       setSources([]);
       setOperationDetected(null);
@@ -985,7 +1011,11 @@ export default function App() {
       const snapshot = await setQueuePaused(!queue.queuePaused);
       queueRef.current = snapshot;
       setQueue(snapshot);
-      if (snapshot.running && !snapshot.queuePaused) setView("copy");
+      if (snapshot.running && !snapshot.queuePaused) {
+        setView("copy");
+        setPhase("running");
+        phaseRef.current = "running";
+      }
       setNotice(
         snapshot.queuePaused
           ? "Queue paused — the current job will finish, then wait."
@@ -1060,6 +1090,11 @@ export default function App() {
       const snapshot = await enqueueJob(historyRequest(entry), entry.totalBytes, "history");
       queueRef.current = snapshot;
       setQueue(snapshot);
+      if (snapshot.running) {
+        setPhase("running");
+        phaseRef.current = "running";
+        setView("copy");
+      }
       setNotice(
         snapshot.running
           ? "History job added to the queue."
@@ -1221,7 +1256,7 @@ export default function App() {
     },
   ];
 
-  const progressVisible = view === "copy" && phase === "running";
+  const progressVisible = isProgressVisible(view, phase, report !== null);
 
   return (
     <div className="app">
@@ -1270,6 +1305,8 @@ export default function App() {
         />
         {progressVisible && (
           <ProgressView
+            finished={phase === "done"}
+            onNewJob={reset}
             expanded={progressExpanded}
             onToggleExpanded={() => setProgressExpanded((v) => !v)}
             operation={operation}
