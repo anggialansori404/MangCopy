@@ -7,7 +7,7 @@ Explorer pain points: a job never aborts because of one locked file, copies
 can pause and resume mid-file, and every copied file can be verified by
 checksum so you *know* the copy is intact.
 
-> **Status: v0.6.2 — Ctrl+V interception.** Optional resident tray mode
+> **Status: v0.6.3 — Ctrl+V interception.** Optional resident tray mode
 > intercepts Ctrl+V in Explorer (and on the desktop) when the clipboard
 > holds files, opening MangCopy's paste dialog instead of the default
 > Windows paste; cut-paste becomes Move. Settings → Updates checks GitHub
