@@ -315,3 +315,24 @@ export function onHistoryChanged(
 ): Promise<UnlistenFn> {
   return listen<HistoryEntry[]>("history-changed", (e) => handler(e.payload));
 }
+
+/** Clipboard files with the operation detected from the drop effect. */
+export interface ClipboardFiles {
+  sources: string[];
+  operation: Operation;
+}
+
+/** Read clipboard files for in-app paste (Ctrl+C → copy, Ctrl+X → move). */
+export function readClipboardFiles(): Promise<ClipboardFiles> {
+  return invoke("read_clipboard_files_cmd");
+}
+
+/** Open the app-data folder (intercept.log, settings, history). */
+export function openAppDataFolder(): Promise<void> {
+  return invoke("open_app_data_folder");
+}
+
+/** Open this project's GitHub page in the default browser. */
+export function openProjectUrl(url: string): Promise<void> {
+  return invoke("open_project_url", { url });
+}

@@ -38,9 +38,25 @@ mod hook;
 pub use decision::{
     choose_shell_window, choose_shell_window_with_reason, choose_uia_destination,
     classify_window_class, decide, file_url_to_path, is_ctrl_v_candidate, normalize_folder_path,
-    parse_drop_effect, paste_outcome, paths_equal, Decision, DropEffect, ForegroundKind, KeyEvent,
-    PasteOutcome, ShellWindowCandidate, DROPEFFECT_COPY, DROPEFFECT_MOVE, VK_V,
+    parse_drop_effect, paste_operation, paste_outcome, paths_equal, Decision, DropEffect,
+    ForegroundKind, KeyEvent, PasteOutcome, ShellWindowCandidate, DROPEFFECT_COPY, DROPEFFECT_MOVE,
+    VK_V,
 };
+
+/// Read the clipboard file list and drop effect for an in-app paste
+/// (File > Paste from clipboard) or a `--paste` launch. Same proven
+/// read path as interception; empty list when the clipboard holds no
+/// files. Non-Windows has no CF_HDROP clipboard: always empty.
+#[cfg(windows)]
+pub fn read_clipboard_files() -> (Vec<String>, DropEffect) {
+    let read = clipboard::read_clipboard_files_and_effect();
+    (read.paths, read.effect)
+}
+
+#[cfg(not(windows))]
+pub fn read_clipboard_files() -> (Vec<String>, DropEffect) {
+    (Vec::new(), DropEffect::Copy)
+}
 
 use crate::launch::LaunchJobDto;
 

@@ -182,7 +182,10 @@ pub fn run() {
             commands::remove_history_entry,
             commands::clear_history,
             commands::shell_integration_status,
-            commands::set_shell_integration
+            commands::set_shell_integration,
+            commands::read_clipboard_files_cmd,
+            commands::open_app_data_folder,
+            commands::open_project_url
         ])
         .run(tauri::generate_context!())
         .expect("error while running MangCopy");

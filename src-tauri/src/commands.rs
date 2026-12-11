@@ -400,3 +400,36 @@ pub(crate) fn open_destination(app: AppHandle, path: String) -> Result<(), Strin
         .open_path(path, None::<&str>)
         .map_err(|e| e.to_string())
 }
+
+/// Clipboard files + detected operation for File > Paste from
+/// clipboard. Empty sources when the clipboard holds no files.
+#[tauri::command]
+pub(crate) fn read_clipboard_files_cmd() -> ClipboardFilesDto {
+    let (sources, effect) = crate::paste_intercept::read_clipboard_files();
+    ClipboardFilesDto {
+        sources,
+        operation: effect.operation().to_string(),
+    }
+}
+
+/// Tools > Open log folder: the app-data dir holds `intercept.log`,
+/// settings, and history.
+#[tauri::command]
+pub(crate) fn open_app_data_folder(app: AppHandle) -> Result<(), String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    app.opener()
+        .open_path(dir.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+/// Help > GitHub repository. Only this project's GitHub pages may be
+/// opened, so the command cannot become a general URL launcher.
+#[tauri::command]
+pub(crate) fn open_project_url(app: AppHandle, url: String) -> Result<(), String> {
+    if !url.starts_with("https://github.com/anggialansori404/MangCopy") {
+        return Err("URL not allowed".to_string());
+    }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| e.to_string())
+}

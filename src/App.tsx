@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { AppBanners, AppHeader, type View } from "./components/AppHeader";
+import { exit } from "@tauri-apps/plugin-process";
+import { AppBanners } from "./components/AppBanners";
+import { MenuBar, type MenuDef, type View } from "./components/MenuBar";
 import ConflictDialog from "./components/ConflictDialog";
 import { useShellIntegration } from "./hooks/useShellIntegration";
 import { useUpdater } from "./hooks/useUpdater";
@@ -33,7 +35,10 @@ import {
   onLaunchJobAvailable,
   onQueueChanged,
   onSettingsChanged,
+  openAppDataFolder,
   openDestination,
+  openProjectUrl,
+  readClipboardFiles,
   removeHistoryEntry,
   removeQueueJob,
   resolveConflict,
@@ -90,6 +95,11 @@ export default function App() {
   const [sources, setSources] = useState<SourceInfo[]>([]);
   const [destination, setDestination] = useState("");
   const [operation, setOperation] = useState<Operation>("copy");
+  // Operation auto-detected from the clipboard drop effect on a paste
+  // load (Ctrl+C → copy, Ctrl+X → move). Manual toggle clears it:
+  // the user's explicit choice wins for that job.
+  const [operationDetected, setOperationDetected] = useState<Operation | null>(null);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [verifyMode, setVerifyMode] = useState<VerifyMode>("none");
   const [conflictPolicy, setConflictPolicy] = useState<ConflictPolicy>("ask");
   const [rows, setRows] = useState<FileRow[]>([]);
@@ -161,20 +171,6 @@ export default function App() {
     return () => media.removeEventListener("change", onChange);
   }, []);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (!event.ctrlKey || event.altKey || event.metaKey) return;
-      const views: View[] = ["copy", "queue", "history", "settings"];
-      const index = Number(event.key) - 1;
-      if (index >= 0 && index < views.length) {
-        event.preventDefault();
-        setView(views[index]);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-
   const updateRow = useCallback((source: string, patch: Partial<FileRow>) => {
     setRows((prev) => {
       const idx = prev.findIndex(
@@ -202,6 +198,7 @@ export default function App() {
       setConflict(null);
       setPaused(false);
       setOperation(job.operation ?? "copy");
+      setOperationDetected(job.paste && job.operation ? job.operation : null);
       applyDefaults(settingsRef.current);
       const nextDestination = job.destinationDir ?? "";
       setDestination(nextDestination);
@@ -378,6 +375,7 @@ export default function App() {
           const request = event.job.request;
           if (request) {
             setOperation(request.operation);
+            setOperationDetected(null);
             setVerifyMode(request.verifyMode);
             setConflictPolicy(request.conflictPolicy);
             setDestination(request.destinationDir);
@@ -651,6 +649,93 @@ export default function App() {
     }
   };
 
+  /** Manual operation toggle: explicit choice wins, hint clears. */
+  const changeOperation = useCallback((next: Operation) => {
+    setOperation(next);
+    setOperationDetected(null);
+  }, []);
+
+  const clearSources = useCallback(() => {
+    sourcesRef.current = [];
+    setSources([]);
+    setOperationDetected(null);
+  }, []);
+
+  /**
+   * File > Paste from clipboard / Ctrl+V inside the app: load the
+   * clipboard files as sources and preset the operation from the
+   * drop effect (Ctrl+C → Copy, Ctrl+X → Move). Destination is left
+   * as-is for the user to confirm; never auto-starts.
+   */
+  const pasteFromClipboard = useCallback(async () => {
+    if (phaseRef.current === "running") {
+      setNotice("A job is running — paste again when it finishes.");
+      return;
+    }
+    try {
+      const clipboard = await readClipboardFiles();
+      if (clipboard.sources.length === 0) {
+        setNotice("The clipboard does not contain any files to paste.");
+        return;
+      }
+      const infos = await statPaths(clipboard.sources);
+      sourcesRef.current = infos;
+      setSources(infos);
+      setOperation(clipboard.operation);
+      setOperationDetected(clipboard.operation);
+      setRows([]);
+      setReport(null);
+      setError(null);
+      setView("copy");
+      setPhase("setup");
+      phaseRef.current = "setup";
+      setNotice(
+        clipboard.operation === "move"
+          ? "Cut files pasted — operation set to Move. Choose a destination, then press Start."
+          : "Copied files pasted — operation set to Copy. Choose a destination, then press Start.",
+      );
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  // Menu shortcuts: Ctrl+O add files, Ctrl+V paste files (outside
+  // text fields, where native text paste must keep working),
+  // Ctrl+Q quit, Ctrl+, settings, Ctrl+1..4 switch view.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!event.ctrlKey || event.altKey || event.metaKey) return;
+      const target = event.target as HTMLElement | null;
+      const inTextField =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target?.isContentEditable;
+      const key = event.key.toLowerCase();
+      const views: View[] = ["copy", "queue", "history", "settings"];
+      const index = Number(event.key) - 1;
+      if (index >= 0 && index < views.length) {
+        event.preventDefault();
+        setView(views[index]);
+      } else if (key === "o") {
+        event.preventDefault();
+        if (phaseRef.current !== "running") void pickFiles();
+      } else if (key === "v" && !inTextField) {
+        event.preventDefault();
+        void pasteFromClipboard();
+      } else if (key === "q") {
+        event.preventDefault();
+        void exit(0);
+      } else if (event.key === ",") {
+        event.preventDefault();
+        setView("settings");
+        void refreshShellStatus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
+
   const totalSourceSize = useMemo(
     () => sources.reduce((sum, s) => sum + s.size, 0),
     [sources],
@@ -706,6 +791,7 @@ export default function App() {
       setQueue(snapshot);
       sourcesRef.current = [];
       setSources([]);
+      setOperationDetected(null);
       setNotice(
         snapshot.running
           ? "Job added to the queue."
@@ -786,6 +872,7 @@ export default function App() {
     setConflict(null);
     setPaused(false);
     setOperation(entry.operation);
+    setOperationDetected(null);
     setVerifyMode(entry.verifyMode);
     setConflictPolicy(entry.conflictPolicy);
     destinationRef.current = entry.destinationDir;
@@ -836,6 +923,7 @@ export default function App() {
     phaseRef.current = "setup";
     sourcesRef.current = [];
     setSources([]);
+    setOperationDetected(null);
     setRows([]);
     setReport(null);
     setError(null);
@@ -858,29 +946,127 @@ export default function App() {
   const canStart = sources.length > 0 && destination.trim().length > 0;
 
   const copyViewProps = {
-    view, phase, sources, destination, operation, verifyMode, conflictPolicy,
+    view, phase, sources, destination, operation, operationDetected, verifyMode, conflictPolicy,
     rows, progress, paused, conflict, report, dragOver, speed, elapsed, queue,
     pct, eta, doneCount, failures, canStart, totalSourceSize, sourcesRef,
-    destinationRef, setSources, setDestination, setOperation, setVerifyMode,
+    destinationRef, setSources, setDestination, setOperation: changeOperation, clearSources, setVerifyMode,
     setConflictPolicy, setPaused, setError, pickFiles, pickFolder,
     pickDestination, addCurrentToQueue, startWith, handleStartQueue, onCancel,
     reset,
   };
 
+  const running = phase === "running";
+  const menus: MenuDef[] = [
+    {
+      label: "File",
+      items: [
+        { label: "Add files…", shortcut: "Ctrl+O", disabled: running, onSelect: () => void pickFiles() },
+        { label: "Add folder…", disabled: running, onSelect: () => void pickFolder() },
+        {
+          label: "Paste from clipboard",
+          shortcut: "Ctrl+V",
+          disabled: running,
+          onSelect: () => void pasteFromClipboard(),
+        },
+        {
+          label: "Clear sources",
+          disabled: running || sources.length === 0,
+          onSelect: clearSources,
+        },
+        { separator: true },
+        { label: "Quit", shortcut: "Ctrl+Q", onSelect: () => void exit(0) },
+      ],
+    },
+    {
+      label: "Edit",
+      items: [
+        {
+          label: "Copy operation",
+          checked: operation === "copy",
+          disabled: running,
+          onSelect: () => changeOperation("copy"),
+        },
+        {
+          label: "Move operation",
+          checked: operation === "move",
+          disabled: running,
+          onSelect: () => changeOperation("move"),
+        },
+        { separator: true },
+        {
+          label: "Preferences…",
+          shortcut: "Ctrl+,",
+          onSelect: () => {
+            setView("settings");
+            void refreshShellStatus();
+          },
+        },
+      ],
+    },
+    {
+      label: "View",
+      items: [
+        ...(["copy", "queue", "history", "settings"] as View[]).map((target, index) => ({
+          label: target[0].toUpperCase() + target.slice(1),
+          shortcut: `Ctrl+${index + 1}`,
+          checked: view === target,
+          onSelect: () => {
+            setView(target);
+            if (target === "settings") void refreshShellStatus();
+          },
+        })),
+        { separator: true },
+        {
+          label: "Dark theme",
+          checked: effectiveTheme === "dark",
+          onSelect: () =>
+            void changeSettings({
+              ...settingsRef.current,
+              theme: effectiveTheme === "dark" ? "light" : "dark",
+            }),
+        },
+      ],
+    },
+    {
+      label: "Tools",
+      items: [
+        { label: "Check for updates", onSelect: () => void runUpdateCheck(true) },
+        {
+          label: "Open log folder",
+          onSelect: () => void openAppDataFolder().catch((e) => setError(String(e))),
+        },
+        { separator: true },
+        {
+          label: "Explorer context menu",
+          checked: shellStatus?.enabled ?? false,
+          disabled: !shellStatus?.supported || shellBusy,
+          onSelect: () => void toggleShellIntegration(!(shellStatus?.enabled ?? false)),
+        },
+      ],
+    },
+    {
+      label: "Help",
+      items: [
+        { label: "About MangCopy", onSelect: () => setAboutOpen(true) },
+        {
+          label: "GitHub repository",
+          onSelect: () =>
+            void openProjectUrl("https://github.com/anggialansori404/MangCopy").catch((e) =>
+              setError(String(e)),
+            ),
+        },
+      ],
+    },
+  ];
+
   return (
     <div className="app">
-      <AppHeader
+      <MenuBar
+        menus={menus}
         view={view}
         setView={setView}
         queue={queue}
         phase={phase}
-        effectiveTheme={effectiveTheme}
-        onToggleTheme={() =>
-          void changeSettings({
-            ...settingsRef.current,
-            theme: effectiveTheme === "dark" ? "light" : "dark",
-          })
-        }
         onOpenSettings={() => void refreshShellStatus()}
       />
 
@@ -960,6 +1146,38 @@ export default function App() {
       <footer className="app-footer">
         <CopyFooter {...copyViewProps} />
       </footer>
+      )}
+
+      {aboutOpen && (
+        <div className="modal-backdrop" onClick={() => setAboutOpen(false)}>
+          <div
+            className="modal about-modal"
+            role="dialog"
+            aria-label="About MangCopy"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <span className="wordmark-mark">
+                <i className="bi bi-copy" aria-hidden />
+              </span>
+              <div>
+                <div className="modal-title">MangCopy {appVersion || ""}</div>
+                <div className="modal-subtitle">Fast, verified file copying for Windows.</div>
+              </div>
+            </div>
+            <p className="about-text">
+              TeraCopy-style copy/move with a job queue, pause/resume, conflict handling,
+              and CRC32 / SHA-256 verification. Ctrl+C and Ctrl+X in Explorer are detected
+              automatically on paste. Settings and history are stored as JSON in the app
+              data folder.
+            </p>
+            <div className="modal-actions">
+              <button className="btn btn-primary" onClick={() => setAboutOpen(false)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {conflict && (

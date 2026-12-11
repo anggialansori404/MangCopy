@@ -97,6 +97,17 @@ impl DropEffect {
     }
 }
 
+/// Operation preset for a paste load: an explicit `--copy`/`--move`
+/// from the caller wins; otherwise the clipboard drop effect decides
+/// (Ctrl+C → copy, Ctrl+X → move) so the user never re-selects it.
+pub fn paste_operation(explicit: Option<&str>, effect: DropEffect) -> &'static str {
+    match explicit {
+        Some("move") => "move",
+        Some("copy") => "copy",
+        _ => effect.operation(),
+    }
+}
+
 /// Parse the raw `Preferred DropEffect` clipboard payload (a DWORD).
 /// Absent or malformed data means copy, matching Explorer's default
 /// when the format is missing.
@@ -1210,5 +1221,17 @@ mod tests {
         );
         assert_eq!(DropEffect::Move.operation(), "move");
         assert_eq!(DropEffect::Copy.operation(), "copy");
+    }
+
+    #[test]
+    fn paste_operation_detects_cut_vs_copy() {
+        // No explicit flag: clipboard effect decides (Ctrl+X → move).
+        assert_eq!(paste_operation(None, DropEffect::Move), "move");
+        assert_eq!(paste_operation(None, DropEffect::Copy), "copy");
+        // Explicit --copy/--move always wins over the effect.
+        assert_eq!(paste_operation(Some("copy"), DropEffect::Move), "copy");
+        assert_eq!(paste_operation(Some("move"), DropEffect::Copy), "move");
+        // Unknown explicit value falls back to the effect.
+        assert_eq!(paste_operation(Some("bogus"), DropEffect::Move), "move");
     }
 }

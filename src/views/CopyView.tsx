@@ -58,6 +58,8 @@ export interface CopyViewProps {
   sources: SourceInfo[];
   destination: string;
   operation: Operation;
+  /** Operation auto-detected from clipboard drop effect, if any. */
+  operationDetected: Operation | null;
   verifyMode: VerifyMode;
   conflictPolicy: ConflictPolicy;
   rows: FileRow[];
@@ -79,7 +81,9 @@ export interface CopyViewProps {
   destinationRef: { current: string };
   setSources: Dispatch<SetStateAction<SourceInfo[]>>;
   setDestination: Dispatch<SetStateAction<string>>;
-  setOperation: Dispatch<SetStateAction<Operation>>;
+  /** Manual operation toggle (clears the detected hint). */
+  setOperation: (operation: Operation) => void;
+  clearSources: () => void;
   setVerifyMode: Dispatch<SetStateAction<VerifyMode>>;
   setConflictPolicy: Dispatch<SetStateAction<ConflictPolicy>>;
   setPaused: Dispatch<SetStateAction<boolean>>;
@@ -97,7 +101,7 @@ export interface CopyViewProps {
 /** Copy view body: setup form, running progress, and done summary. */
 export function CopyView(props: CopyViewProps) {
   const {
-    phase, sources, destination, operation, verifyMode, conflictPolicy, rows, progress, paused, conflict, report, dragOver, speed, elapsed, pct, eta, doneCount, failures, totalSourceSize, sourcesRef, destinationRef, setSources, setDestination, setOperation, setVerifyMode, setConflictPolicy, pickFiles, pickFolder, pickDestination,
+    phase, sources, destination, operation, operationDetected, verifyMode, conflictPolicy, rows, progress, paused, conflict, report, dragOver, speed, elapsed, pct, eta, doneCount, failures, totalSourceSize, sourcesRef, destinationRef, setSources, setDestination, setOperation, clearSources, setVerifyMode, setConflictPolicy, pickFiles, pickFolder, pickDestination,
   } = props;
   return (
     <>
@@ -152,28 +156,24 @@ export function CopyView(props: CopyViewProps) {
               </div>
               <div className="source-actions">
                 <button className="btn btn-small" onClick={() => void pickFiles()}>
-                  <i className="bi bi-file-earmark-plus" aria-hidden /> Add files
+                  + Add files
                 </button>
                 <button className="btn btn-small" onClick={() => void pickFolder()}>
-                  <i className="bi bi-folder-plus" aria-hidden /> Add folder
+                  + Add folder
                 </button>
-                {sources.length > 0 && (
-                  <button
-                    className="btn btn-small"
-                    onClick={() => {
-                      sourcesRef.current = [];
-                      setSources([]);
-                    }}
-                  >
-                    <i className="bi bi-trash" aria-hidden /> Clear
-                  </button>
-                )}
+                <button
+                  className="btn btn-small"
+                  disabled={sources.length === 0}
+                  onClick={clearSources}
+                >
+                  Clear
+                </button>
               </div>
             </section>
 
             <section>
               <div className="section-label">
-                <span>Destination folder</span>
+                <span>Destination</span>
               </div>
               <div className="dest-row">
                 <input
@@ -188,7 +188,7 @@ export function CopyView(props: CopyViewProps) {
                   spellCheck={false}
                 />
                 <button className="btn" onClick={() => void pickDestination()}>
-                  <i className="bi bi-folder2-open" aria-hidden /> Browse
+                  Browse
                 </button>
               </div>
             </section>
@@ -211,9 +211,14 @@ export function CopyView(props: CopyViewProps) {
                       Move
                     </button>
                   </div>
+                  {operationDetected && (
+                    <div className="detected-hint">
+                      detected: {operationDetected === "move" ? "Ctrl+X" : "Ctrl+C"}
+                    </div>
+                  )}
                 </div>
                 <div className="option-field">
-                  <label htmlFor="verify-select">Verify after copy</label>
+                  <label htmlFor="verify-select">Verify</label>
                   <select
                     id="verify-select"
                     className="select"
@@ -226,7 +231,7 @@ export function CopyView(props: CopyViewProps) {
                   </select>
                 </div>
                 <div className="option-field">
-                  <label htmlFor="conflict-select">If destination exists</label>
+                  <label htmlFor="conflict-select">If exists</label>
                   <select
                     id="conflict-select"
                     className="select"
@@ -448,14 +453,14 @@ export function CopyFooter(props: CopyViewProps) {
                 disabled={!canStart}
                 onClick={() => void addCurrentToQueue()}
               >
-                <i className="bi bi-list-ol" aria-hidden /> Add to queue
+Add to queue
               </button>
               {canStart ? (
                 <button
                   className="btn btn-primary btn-start"
                   onClick={() => void startWith(sources.map((s) => s.path))}
                 >
-                  <i className="bi bi-play-fill" aria-hidden /> Start
+Start
                 </button>
               ) : (
                 <button
@@ -463,7 +468,7 @@ export function CopyFooter(props: CopyViewProps) {
                   disabled={queue.waiting.length === 0}
                   onClick={() => void handleStartQueue()}
                 >
-                  <i className="bi bi-play-fill" aria-hidden /> Start queue
+Start queue
                 </button>
               )}
             </div>

@@ -15,6 +15,15 @@ pub(crate) struct PlannedFileDto {
     pub(crate) size: u64,
 }
 
+/// Clipboard file list for in-app paste, with the operation detected
+/// from the drop effect (`"copy"` for Ctrl+C, `"move"` for Ctrl+X).
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ClipboardFilesDto {
+    pub(crate) sources: Vec<String>,
+    pub(crate) operation: String,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SourceInfoDto {

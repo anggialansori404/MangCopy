@@ -424,9 +424,11 @@ fn long_nested_path_copies() {
 
 #[test]
 fn long_path_helper_is_identity_off_windows() {
-    let path = Path::new("/tmp/some/file.txt");
     #[cfg(not(windows))]
-    assert_eq!(to_long_path(path), path);
+    {
+        let path = Path::new("/tmp/some/file.txt");
+        assert_eq!(to_long_path(path), path);
+    }
     #[cfg(windows)]
     assert_eq!(
         to_long_path(Path::new(r"C:\some\file.txt")),

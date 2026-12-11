@@ -87,12 +87,10 @@ where
             "--" => positional_only = true,
             "--copy" => job.operation = Some("copy".to_string()),
             "--move" => job.operation = Some("move".to_string()),
-            "--paste" => {
-                job.paste = true;
-                if job.operation.is_none() {
-                    job.operation = Some("copy".to_string());
-                }
-            }
+            // No operation preset here: resolve_paste detects
+            // Ctrl+C vs Ctrl+X from the clipboard drop effect,
+            // unless --copy/--move was given explicitly.
+            "--paste" => job.paste = true,
             "--to" => match iter.next() {
                 Some(destination) if !destination.starts_with("--") => {
                     job.destination_dir = Some(resolve(&destination, cwd));
@@ -106,12 +104,7 @@ where
                     match other.as_str() {
                         "--copy" => job.operation = Some("copy".to_string()),
                         "--move" => job.operation = Some("move".to_string()),
-                        "--paste" => {
-                            job.paste = true;
-                            if job.operation.is_none() {
-                                job.operation = Some("copy".to_string());
-                            }
-                        }
+                        "--paste" => job.paste = true,
                         _ => {}
                     }
                 }
@@ -135,42 +128,30 @@ where
     job
 }
 
-#[cfg(windows)]
-fn clipboard_file_paths() -> Result<Vec<String>, String> {
-    clipboard_win::get_clipboard::<Vec<String>, _>(clipboard_win::formats::FileList)
-        .map_err(|error| format!("could not read files from the clipboard: {error}"))
-}
-
-#[cfg(not(windows))]
-fn clipboard_file_paths() -> Result<Vec<String>, String> {
-    // Clipboard file lists (CF_HDROP) are a Windows shell concept. The
-    // stub keeps the launch grammar identical on other platforms.
-    Ok(Vec::new())
-}
-
 /// Resolve a `--paste` request by prepending clipboard files to any
 /// positional sources, preserving order and removing exact duplicates.
+/// The operation is detected from the clipboard drop effect (Ctrl+C →
+/// copy, Ctrl+X → move) unless `--copy`/`--move` was explicit, so
+/// right-click "Paste with MangCopy" after a cut presets Move.
 pub fn resolve_paste(job: &mut LaunchJobDto) {
     if !job.paste {
         return;
     }
-    match clipboard_file_paths() {
-        Ok(clipboard_paths) => {
-            let mut merged = Vec::with_capacity(clipboard_paths.len() + job.sources.len());
-            for path in clipboard_paths.into_iter().chain(job.sources.drain(..)) {
-                if !merged.contains(&path) {
-                    merged.push(path);
-                }
-            }
-            job.sources = merged;
-            if job.sources.is_empty() {
-                set_error(
-                    job,
-                    "the clipboard does not contain any files to paste".to_string(),
-                );
-            }
+    let (clipboard_paths, effect) = crate::paste_intercept::read_clipboard_files();
+    job.operation =
+        Some(crate::paste_intercept::paste_operation(job.operation.as_deref(), effect).to_string());
+    let mut merged = Vec::with_capacity(clipboard_paths.len() + job.sources.len());
+    for path in clipboard_paths.into_iter().chain(job.sources.drain(..)) {
+        if !merged.contains(&path) {
+            merged.push(path);
         }
-        Err(message) => set_error(job, message),
+    }
+    job.sources = merged;
+    if job.sources.is_empty() {
+        set_error(
+            job,
+            "the clipboard does not contain any files to paste".to_string(),
+        );
     }
 }
 
@@ -226,7 +207,9 @@ mod tests {
             Path::new("/work"),
         );
         assert!(paste.paste);
-        assert_eq!(paste.operation.as_deref(), Some("copy"));
+        // Operation is detected in resolve_paste from the clipboard
+        // drop effect, not preset to copy at parse time.
+        assert_eq!(paste.operation, None);
         assert_eq!(paste.destination_dir.as_deref(), Some("/dest"));
     }
 
