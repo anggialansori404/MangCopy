@@ -7,7 +7,10 @@ Explorer pain points: a job never aborts because of one locked file, copies
 can pause and resume mid-file, and every copied file can be verified by
 checksum so you *know* the copy is intact.
 
-> **Status: v0.5.0 — OTA updates.** Settings → Updates checks GitHub
+> **Status: v0.6.0 — Ctrl+V interception.** Optional resident tray mode
+> intercepts Ctrl+V in Explorer (and on the desktop) when the clipboard
+> holds files, opening MangCopy's paste dialog instead of the default
+> Windows paste; cut-paste becomes Move. Settings → Updates checks GitHub
 > Releases, downloads with progress, and installs signed updates in-app.
 > Job queue, history, settings, and Explorer shell integration (right-click
 > **Copy/Move with MangCopy...** and **Paste with MangCopy**; per-user
