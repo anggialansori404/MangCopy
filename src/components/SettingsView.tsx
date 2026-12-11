@@ -125,6 +125,30 @@ export default function SettingsView({
 
       <section>
         <div className="section-label">
+          <span>Copy engine</span>
+        </div>
+        <div className="panel settings-panel">
+          <div className="settings-row">
+            <div className="settings-text">
+              <div className="settings-label">Parallel small-file copy</div>
+              <div className="settings-desc">
+                Copy files under 8 MiB with several workers at once — much faster for
+                folders with thousands of small files. Large files always use a single
+                stream. Turn off if a slow USB drive or network share behaves worse
+                with parallel transfers.
+              </div>
+            </div>
+            <Switch
+              label="Parallel small-file copy"
+              checked={settings.parallelSmallFiles}
+              onChange={(checked) => patch({ parallelSmallFiles: checked })}
+            />
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <div className="section-label">
           <span>Queue &amp; notifications</span>
         </div>
         <div className="panel settings-panel">

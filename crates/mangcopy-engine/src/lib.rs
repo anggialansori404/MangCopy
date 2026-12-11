@@ -25,6 +25,12 @@ pub use error::EngineError;
 pub use hash::{hash_bytes_crc32, hash_bytes_sha256, hash_file, verify_pair, VerifyOutcome};
 pub use paths::to_long_path;
 
+/// Files strictly below this size are copied by the parallel worker
+/// pool when [`JobSpec::parallel_small_files`] is on. Below 8 MiB,
+/// per-file overhead dominates transfer time; above it a single
+/// buffered stream already saturates the disk.
+pub const SMALL_FILE_THRESHOLD: u64 = 8 * 1024 * 1024;
+
 /// Copy or move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
@@ -92,6 +98,15 @@ pub struct JobSpec {
     /// first. Exists for testing the cross-volume fallback and for
     /// settings that want a verified copy before the source is deleted.
     pub force_move_copy: bool,
+    /// Copy small files (< 8 MiB) with a parallel worker pool instead
+    /// of one sequential stream. Per-file overhead dominates small-file
+    /// jobs, so workers hide that latency; large files always use the
+    /// sequential streaming path. Semantics (conflicts, pause/cancel,
+    /// verify, error skip) are identical either way.
+    pub parallel_small_files: bool,
+    /// Worker count for the small-file pool; 0 = auto
+    /// (min(8, available parallelism), at least 2).
+    pub parallel_workers: usize,
 }
 
 impl JobSpec {
@@ -104,6 +119,8 @@ impl JobSpec {
             verify_mode: VerifyMode::None,
             buffer_size: 1024 * 1024,
             force_move_copy: false,
+            parallel_small_files: true,
+            parallel_workers: 0,
         }
     }
 }

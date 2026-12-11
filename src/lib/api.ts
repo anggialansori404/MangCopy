@@ -257,6 +257,7 @@ export interface Settings {
   autoCheckUpdates: boolean;
   interceptCtrlV: boolean;
   startWithWindows: boolean;
+  parallelSmallFiles: boolean;
 }
 
 export function getSettings(): Promise<Settings> {

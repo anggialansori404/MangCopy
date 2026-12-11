@@ -36,6 +36,10 @@ pub struct Settings {
     pub intercept_ctrl_v: bool,
     /// Launch MangCopy at Windows sign-in (per-user Run key).
     pub start_with_windows: bool,
+    /// Copy small files (< 8 MiB) with a parallel worker pool.
+    /// Default on; pre-existing settings files get it enabled.
+    #[serde(default = "default_true")]
+    pub parallel_small_files: bool,
 }
 
 impl Default for Settings {
@@ -50,6 +54,7 @@ impl Default for Settings {
             auto_check_updates: true,
             intercept_ctrl_v: false,
             start_with_windows: false,
+            parallel_small_files: true,
         }
     }
 }
@@ -243,6 +248,7 @@ mod tests {
             auto_check_updates: false,
             intercept_ctrl_v: true,
             start_with_windows: true,
+            parallel_small_files: false,
         };
         save_settings(&path, &settings).expect("save settings");
         assert_eq!(load_settings(&path), settings);
@@ -260,6 +266,8 @@ mod tests {
         // New opt-in fields default off for pre-existing settings files.
         assert!(!loaded.intercept_ctrl_v);
         assert!(!loaded.start_with_windows);
+        // Parallel small-file copy defaults on for old settings files.
+        assert!(loaded.parallel_small_files);
         let _ = fs::remove_dir_all(dir);
     }
 

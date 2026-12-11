@@ -1,25 +1,129 @@
 //! Job execution: copy/move loop, conflicts, verification, progress.
+//!
+//! Small files (< [`SMALL_FILE_THRESHOLD`]) are copied by a worker pool
+//! when `spec.parallel_small_files` is on: for thousands of small files
+//! the per-file overhead (open/create/close, directory updates, verify
+//! hashing) dominates, and parallel workers hide that latency — the one
+//! case where a copy tool can honestly beat Explorer's sequential
+//! stream. Large files keep the single sequential streaming path, where
+//! throughput is disk-bound and parallel streams would only thrash.
+//!
+//! Semantics are identical in both paths (same `process_file`):
+//! - Conflict `Ask` dialogs are serialized through a lock, so the user
+//!   still sees one dialog at a time; "apply to all" updates the shared
+//!   effective policy for every worker.
+//! - Files in one batch that target the same destination are deferred
+//!   to a sequential pass after the batch, preserving last-wins order
+//!   and preventing interleaved writes to one destination.
+//! - Outcomes are recorded by plan index, so the final report order is
+//!   deterministic regardless of worker completion order.
 
+use std::collections::HashSet;
 use std::fs::{self, File, FileTimes};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::hash::hash_file_controlled;
-use crate::paths::{fs_path, same_file, unique_destination};
+use crate::paths::{fs_path, same_file};
 use crate::{
     ConflictPolicy, Event, FileOutcome, FileStatus, JobControl, JobReport, JobSpec, Operation,
-    VerifyMode,
+    VerifyMode, SMALL_FILE_THRESHOLD,
 };
 
 use super::plan::{Plan, WorkItem};
 use super::PROGRESS_INTERVAL;
 
-pub(super) struct Runner {
-    pub(super) spec: JobSpec,
+/// Per-worker copy buffer for small files. Bounded memory: at most
+/// 8 workers x 256 KiB = 2 MiB regardless of file count or size.
+const SMALL_FILE_BUFFER: usize = 256 * 1024;
+
+/// Resolve the worker count: explicit `parallel_workers` wins, 0 means
+/// auto = min(8, available parallelism). At least 2 when parallel is
+/// enabled (a 1-core machine still overlaps I/O wait with hashing),
+/// never more than the batch needs.
+fn worker_count(spec: &JobSpec, batch_len: usize) -> usize {
+    if !spec.parallel_small_files || batch_len < 2 {
+        return 1;
+    }
+    let wanted = if spec.parallel_workers > 0 {
+        spec.parallel_workers
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8)
+    };
+    wanted.clamp(1, batch_len)
+}
+
+/// State shared by the sequential path and every pool worker.
+pub(super) struct Shared {
+    spec: JobSpec,
     /// Starts as `spec.conflict_policy`; an "apply to all" conflict
     /// answer replaces it for the rest of the job.
+    effective_policy: Mutex<ConflictPolicy>,
+    /// Serializes Ask dialogs: one at a time across all workers.
+    conflict_lock: Mutex<()>,
+    /// Destination paths claimed by in-flight files, so parallel
+    /// Rename resolution can never hand out the same name twice.
+    claimed_destinations: Mutex<HashSet<PathBuf>>,
+    control: JobControl,
+    tx: Sender<Event>,
+    total_bytes: u64,
+    bytes_done: AtomicU64,
+    last_progress: Mutex<Instant>,
+    cancelled: AtomicBool,
+}
+
+impl Shared {
+    fn emit_progress(&self, current: Option<PathBuf>, file_done: u64, file_total: u64) {
+        if let Ok(mut last) = self.last_progress.lock() {
+            *last = Instant::now();
+        }
+        let _ = self.tx.send(Event::Progress {
+            bytes_done: self.bytes_done.load(Ordering::Relaxed),
+            bytes_total: self.total_bytes,
+            current_file: current,
+            file_bytes_done: file_done,
+            file_bytes_total: file_total,
+        });
+    }
+
+    fn maybe_progress(&self, current: &Path, file_done: u64, file_total: u64) {
+        // try_lock: progress is cosmetic; never stall a worker on it.
+        if let Ok(mut last) = self.last_progress.try_lock() {
+            if last.elapsed() >= PROGRESS_INTERVAL {
+                *last = Instant::now();
+                drop(last);
+                let _ = self.tx.send(Event::Progress {
+                    bytes_done: self.bytes_done.load(Ordering::Relaxed),
+                    bytes_total: self.total_bytes,
+                    current_file: Some(current.to_path_buf()),
+                    file_bytes_done: file_done,
+                    file_bytes_total: file_total,
+                });
+            }
+        }
+    }
+
+    fn policy(&self) -> ConflictPolicy {
+        self.effective_policy
+            .lock()
+            .map(|p| *p)
+            .unwrap_or(self.spec.conflict_policy)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed) || self.control.is_cancelled()
+    }
+}
+
+pub(super) struct Runner {
+    pub(super) spec: JobSpec,
     pub(super) effective_policy: ConflictPolicy,
     pub(super) control: JobControl,
     pub(super) tx: Sender<Event>,
@@ -29,61 +133,57 @@ pub(super) struct Runner {
     pub(super) cancelled: bool,
 }
 
+struct BatchItem {
+    index: usize,
+    source: PathBuf,
+    destination: PathBuf,
+    size: u64,
+}
+
 impl Runner {
     pub(super) fn run(&mut self, plan: Plan, started: Instant) -> JobReport {
-        let _ = self.tx.send(Event::JobStarted {
+        let shared = Shared {
+            effective_policy: Mutex::new(self.effective_policy),
+            conflict_lock: Mutex::new(()),
+            claimed_destinations: Mutex::new(HashSet::new()),
+            control: self.control.clone(),
+            tx: self.tx.clone(),
+            total_bytes: self.total_bytes,
+            bytes_done: AtomicU64::new(self.bytes_done),
+            last_progress: Mutex::new(self.last_progress),
+            cancelled: AtomicBool::new(self.cancelled),
+            spec: self.spec.clone(),
+        };
+        let _ = shared.tx.send(Event::JobStarted {
             total_files: plan.total_files,
             total_bytes: plan.total_bytes,
         });
-        self.emit_progress(None, 0, 0);
+        shared.emit_progress(None, 0, 0);
 
-        let mut outcomes = Vec::new();
-        for item in plan.items {
-            if self.cancelled || self.control.is_cancelled() {
-                self.cancelled = true;
-                match item {
-                    WorkItem::File {
-                        source,
-                        destination,
-                        size,
-                    } => outcomes.push(FileOutcome {
-                        source,
-                        destination: Some(destination),
-                        status: FileStatus::Cancelled,
-                        bytes: size,
-                        verified: None,
-                        error: Some("cancelled".to_string()),
-                    }),
-                    WorkItem::Failed { source, error } => outcomes.push(FileOutcome {
-                        source,
-                        destination: None,
-                        status: FileStatus::Failed,
-                        bytes: 0,
-                        verified: None,
-                        error: Some(error),
-                    }),
-                    WorkItem::Skipped { source, reason } => outcomes.push(FileOutcome {
-                        source,
-                        destination: None,
-                        status: FileStatus::Skipped,
-                        bytes: 0,
-                        verified: None,
-                        error: Some(reason),
-                    }),
-                    WorkItem::CreateDir(_) => {}
-                }
+        let total_items = plan.items.len();
+        let mut outcomes: Vec<Option<FileOutcome>> = (0..total_items).map(|_| None).collect();
+        let mut batch: Vec<BatchItem> = Vec::new();
+        // Reused sequential buffer (large files + deferred duplicates).
+        let mut seq_buffer = vec![0u8; shared.spec.buffer_size.clamp(8 * 1024, 16 * 1024 * 1024)];
+
+        for (index, item) in plan.items.into_iter().enumerate() {
+            if shared.is_cancelled() {
+                shared.cancelled.store(true, Ordering::Relaxed);
+                // Flush first so pending batch items get Cancelled
+                // outcomes through the normal path.
+                flush_batch(&shared, &mut batch, &mut outcomes, &mut seq_buffer);
+                outcomes[index] = cancelled_item_outcome(&shared, item);
                 continue;
             }
-
             match item {
                 WorkItem::CreateDir(dir) => {
                     if let Err(e) = fs::create_dir_all(fs_path(&dir)) {
                         let error = format!("cannot create directory: {e}");
-                        let _ = self.tx.send(Event::FileFailed {
+                        let _ = shared.tx.send(Event::FileFailed {
                             source: dir.clone(),
                             error: error.clone(),
                         });
-                        outcomes.push(FileOutcome {
+                        outcomes[index] = Some(FileOutcome {
                             source: dir.clone(),
                             destination: Some(dir),
                             status: FileStatus::Failed,
@@ -94,11 +194,11 @@ impl Runner {
                     }
                 }
                 WorkItem::Failed { source, error } => {
-                    let _ = self.tx.send(Event::FileFailed {
+                    let _ = shared.tx.send(Event::FileFailed {
                         source: source.clone(),
                         error: error.clone(),
                     });
-                    outcomes.push(FileOutcome {
+                    outcomes[index] = Some(FileOutcome {
                         source,
                         destination: None,
                         status: FileStatus::Failed,
@@ -108,11 +208,11 @@ impl Runner {
                     });
                 }
                 WorkItem::Skipped { source, reason } => {
-                    let _ = self.tx.send(Event::FileSkipped {
+                    let _ = shared.tx.send(Event::FileSkipped {
                         source: source.clone(),
                         reason: reason.clone(),
                     });
-                    outcomes.push(FileOutcome {
+                    outcomes[index] = Some(FileOutcome {
                         source,
                         destination: None,
                         status: FileStatus::Skipped,
@@ -126,383 +226,563 @@ impl Runner {
                     destination,
                     size,
                 } => {
-                    let outcome = self.process_file(source, destination, size);
-                    if outcome.status == FileStatus::Cancelled {
-                        self.cancelled = true;
+                    if size < SMALL_FILE_THRESHOLD && shared.spec.parallel_small_files {
+                        batch.push(BatchItem {
+                            index,
+                            source,
+                            destination,
+                            size,
+                        });
+                    } else {
+                        flush_batch(&shared, &mut batch, &mut outcomes, &mut seq_buffer);
+                        let outcome =
+                            process_file(&shared, source, destination, size, &mut seq_buffer);
+                        if outcome.status == FileStatus::Cancelled {
+                            shared.cancelled.store(true, Ordering::Relaxed);
+                        }
+                        outcomes[index] = Some(outcome);
                     }
-                    outcomes.push(outcome);
                 }
             }
         }
+        flush_batch(&shared, &mut batch, &mut outcomes, &mut seq_buffer);
 
-        self.emit_progress(None, 0, 0);
+        shared.emit_progress(None, 0, 0);
         let report = JobReport {
-            outcomes,
+            outcomes: outcomes.into_iter().flatten().collect(),
             total_files: plan.total_files,
             total_bytes: plan.total_bytes,
-            bytes_done: self.bytes_done,
-            cancelled: self.cancelled,
+            bytes_done: shared.bytes_done.load(Ordering::Relaxed),
+            cancelled: shared.cancelled.load(Ordering::Relaxed),
             elapsed: started.elapsed(),
         };
-        let _ = self.tx.send(Event::JobFinished {
+        let _ = shared.tx.send(Event::JobFinished {
             report: report.clone(),
         });
         report
     }
+}
 
-    fn emit_progress(&mut self, current: Option<PathBuf>, file_done: u64, file_total: u64) {
-        self.last_progress = Instant::now();
-        let _ = self.tx.send(Event::Progress {
-            bytes_done: self.bytes_done,
-            bytes_total: self.total_bytes,
-            current_file: current,
-            file_bytes_done: file_done,
-            file_bytes_total: file_total,
-        });
-    }
-
-    fn maybe_progress(&mut self, current: &Path, file_done: u64, file_total: u64) {
-        if self.last_progress.elapsed() >= PROGRESS_INTERVAL {
-            self.emit_progress(Some(current.to_path_buf()), file_done, file_total);
-        }
-    }
-
-    fn skipped_outcome(
-        &mut self,
-        source: PathBuf,
-        destination: PathBuf,
-        size: u64,
-        reason: &str,
-    ) -> FileOutcome {
-        self.bytes_done += size;
-        let _ = self.tx.send(Event::FileSkipped {
-            source: source.clone(),
-            reason: reason.to_string(),
-        });
-        self.emit_progress(Some(source.clone()), size, size);
-        FileOutcome {
-            source,
-            destination: Some(destination),
-            status: FileStatus::Skipped,
-            bytes: size,
-            verified: None,
-            error: Some(reason.to_string()),
-        }
-    }
-
-    fn failed_outcome(
-        &mut self,
-        source: PathBuf,
-        destination: Option<PathBuf>,
-        bytes: u64,
-        verified: Option<bool>,
-        error: String,
-    ) -> FileOutcome {
-        let _ = self.tx.send(Event::FileFailed {
-            source: source.clone(),
-            error: error.clone(),
-        });
-        FileOutcome {
+fn cancelled_item_outcome(shared: &Shared, item: WorkItem) -> Option<FileOutcome> {
+    match item {
+        WorkItem::File {
             source,
             destination,
-            status: FileStatus::Failed,
-            bytes,
-            verified,
-            error: Some(error),
-        }
-    }
-
-    fn cancelled_outcome(
-        &mut self,
-        source: PathBuf,
-        destination: PathBuf,
-        bytes: u64,
-        note: &str,
-    ) -> FileOutcome {
-        FileOutcome {
+            size,
+        } => Some(FileOutcome {
             source,
             destination: Some(destination),
             status: FileStatus::Cancelled,
-            bytes,
+            bytes: size,
             verified: None,
-            error: Some(note.to_string()),
+            error: Some("cancelled".to_string()),
+        }),
+        WorkItem::Failed { source, error } => {
+            let _ = shared.tx.send(Event::FileFailed {
+                source: source.clone(),
+                error: error.clone(),
+            });
+            Some(FileOutcome {
+                source,
+                destination: None,
+                status: FileStatus::Failed,
+                bytes: 0,
+                verified: None,
+                error: Some(error),
+            })
+        }
+        WorkItem::Skipped { source, reason } => Some(FileOutcome {
+            source,
+            destination: None,
+            status: FileStatus::Skipped,
+            bytes: 0,
+            verified: None,
+            error: Some(reason),
+        }),
+        // CreateDir has no outcome in the report (dirs are not files).
+        WorkItem::CreateDir(_) => None,
+    }
+}
+
+/// Run one batch of small files through the worker pool (or sequentially
+/// when the pool size resolves to 1). Duplicate destinations within the
+/// batch are deferred to a sequential pass in plan order.
+fn flush_batch(
+    shared: &Shared,
+    batch: &mut Vec<BatchItem>,
+    outcomes: &mut [Option<FileOutcome>],
+    seq_buffer: &mut [u8],
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let items: Vec<BatchItem> = std::mem::take(batch);
+    let mut seen_destinations: HashSet<PathBuf> = HashSet::new();
+    let mut parallel: Vec<BatchItem> = Vec::new();
+    let mut deferred: Vec<BatchItem> = Vec::new();
+    for item in items {
+        if seen_destinations.insert(item.destination.clone()) {
+            parallel.push(item);
+        } else {
+            deferred.push(item);
         }
     }
 
-    fn process_file(&mut self, source: PathBuf, destination: PathBuf, size: u64) -> FileOutcome {
-        let _ = self.tx.send(Event::FileStarted {
-            source: source.clone(),
-            destination: destination.clone(),
-            size,
+    let workers = worker_count(&shared.spec, parallel.len());
+    if workers <= 1 {
+        for item in parallel {
+            let index = item.index;
+            outcomes[index] = Some(run_batch_item(shared, item, seq_buffer));
+        }
+    } else {
+        let next = AtomicUsize::new(0);
+        let results: Mutex<Vec<(usize, FileOutcome)>> = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let mut buffer = vec![0u8; SMALL_FILE_BUFFER];
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = parallel.get(i) else { break };
+                        // Clone the item data: BatchItem is not Sync
+                        // to move out of the shared slice.
+                        let item = BatchItem {
+                            index: item.index,
+                            source: item.source.clone(),
+                            destination: item.destination.clone(),
+                            size: item.size,
+                        };
+                        let index = item.index;
+                        let outcome = run_batch_item(shared, item, &mut buffer);
+                        if let Ok(mut results) = results.lock() {
+                            results.push((index, outcome));
+                        }
+                    }
+                });
+            }
         });
+        if let Ok(results) = results.into_inner() {
+            for (index, outcome) in results {
+                outcomes[index] = Some(outcome);
+            }
+        }
+    }
 
-        if same_file(&source, &destination) {
-            return self.skipped_outcome(
+    for item in deferred {
+        let index = item.index;
+        outcomes[index] = Some(run_batch_item(shared, item, seq_buffer));
+    }
+}
+
+fn run_batch_item(shared: &Shared, item: BatchItem, buffer: &mut [u8]) -> FileOutcome {
+    if shared.is_cancelled() {
+        shared.cancelled.store(true, Ordering::Relaxed);
+        return FileOutcome {
+            source: item.source,
+            destination: Some(item.destination),
+            status: FileStatus::Cancelled,
+            bytes: item.size,
+            verified: None,
+            error: Some("cancelled".to_string()),
+        };
+    }
+    // No pause wait before process_file: conflict resolution must be
+    // reachable while paused (existing semantics); the copy loop
+    // honours pause at chunk boundaries, including before chunk one.
+    let outcome = process_file(shared, item.source, item.destination, item.size, buffer);
+    if outcome.status == FileStatus::Cancelled {
+        shared.cancelled.store(true, Ordering::Relaxed);
+    }
+    outcome
+}
+
+fn skipped_outcome(
+    shared: &Shared,
+    source: PathBuf,
+    destination: PathBuf,
+    size: u64,
+    reason: &str,
+) -> FileOutcome {
+    shared.bytes_done.fetch_add(size, Ordering::Relaxed);
+    let _ = shared.tx.send(Event::FileSkipped {
+        source: source.clone(),
+        reason: reason.to_string(),
+    });
+    shared.maybe_progress(&source, size, size);
+    FileOutcome {
+        source,
+        destination: Some(destination),
+        status: FileStatus::Skipped,
+        bytes: size,
+        verified: None,
+        error: Some(reason.to_string()),
+    }
+}
+
+fn failed_outcome(
+    shared: &Shared,
+    source: PathBuf,
+    destination: Option<PathBuf>,
+    bytes: u64,
+    verified: Option<bool>,
+    error: String,
+) -> FileOutcome {
+    let _ = shared.tx.send(Event::FileFailed {
+        source: source.clone(),
+        error: error.clone(),
+    });
+    FileOutcome {
+        source,
+        destination,
+        status: FileStatus::Failed,
+        bytes,
+        verified,
+        error: Some(error),
+    }
+}
+
+fn cancelled_outcome(source: PathBuf, destination: PathBuf, bytes: u64, note: &str) -> FileOutcome {
+    FileOutcome {
+        source,
+        destination: Some(destination),
+        status: FileStatus::Cancelled,
+        bytes,
+        verified: None,
+        error: Some(note.to_string()),
+    }
+}
+
+/// Claim a destination path for this job. Returns false when another
+/// in-flight file already claimed it.
+fn claim_destination(shared: &Shared, dest: &Path) -> bool {
+    shared
+        .claimed_destinations
+        .lock()
+        .map(|mut claimed| claimed.insert(dest.to_path_buf()))
+        .unwrap_or(true)
+}
+
+/// Rename-policy destination: first `name (n).ext` that neither exists
+/// on disk nor is claimed by another worker. The claim is taken
+/// atomically with the choice, so two workers can never pick one name.
+fn claim_unique_destination(shared: &Shared, dest: &Path) -> PathBuf {
+    let stem = dest
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let extension = dest
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let mut claimed = match shared.claimed_destinations.lock() {
+        Ok(claimed) => claimed,
+        Err(_) => return dest.to_path_buf(),
+    };
+    let mut n = 1u64;
+    loop {
+        let candidate = dest.with_file_name(format!("{stem} ({n}){extension}"));
+        if !claimed.contains(&candidate) && fs::symlink_metadata(fs_path(&candidate)).is_err() {
+            claimed.insert(candidate.clone());
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn process_file(
+    shared: &Shared,
+    source: PathBuf,
+    destination: PathBuf,
+    size: u64,
+    buffer: &mut [u8],
+) -> FileOutcome {
+    let _ = shared.tx.send(Event::FileStarted {
+        source: source.clone(),
+        destination: destination.clone(),
+        size,
+    });
+
+    let mut dest = destination;
+    if fs::symlink_metadata(fs_path(&dest)).is_ok() {
+        // same_file canonicalizes both paths (expensive); only needed
+        // when the destination actually exists.
+        if same_file(&source, &dest) {
+            return skipped_outcome(
+                shared,
                 source,
-                destination,
+                dest,
                 size,
                 "source and destination are the same file",
             );
         }
-
-        let mut dest = destination;
-        if fs::symlink_metadata(fs_path(&dest)).is_ok() {
-            let policy = match self.effective_policy {
-                ConflictPolicy::Ask => match self.ask_conflict(&source, &dest, size) {
-                    Some(policy) => policy,
-                    None => {
-                        return self.cancelled_outcome(
-                            source,
-                            dest,
-                            0,
-                            "cancelled while waiting for conflict decision",
-                        );
-                    }
-                },
-                other => other,
-            };
-            match policy {
-                ConflictPolicy::Skip => {
-                    return self.skipped_outcome(source, dest, size, "destination exists");
+        let policy = match shared.policy() {
+            ConflictPolicy::Ask => match ask_conflict(shared, &source, &dest, size) {
+                Some(policy) => policy,
+                None => {
+                    return cancelled_outcome(
+                        source,
+                        dest,
+                        0,
+                        "cancelled while waiting for conflict decision",
+                    );
                 }
-                ConflictPolicy::Rename => {
-                    dest = unique_destination(&dest);
-                }
-                ConflictPolicy::Overwrite => {
-                    if fs::metadata(fs_path(&dest))
-                        .map(|md| md.is_dir())
-                        .unwrap_or(false)
-                    {
-                        return self.failed_outcome(
-                            source,
-                            Some(dest),
-                            0,
-                            None,
-                            "destination exists and is a directory".to_string(),
-                        );
-                    }
-                    clear_readonly(&dest);
-                }
-                // ask_conflict only returns concrete policies; this arm
-                // is defensive so the engine never panics.
-                ConflictPolicy::Ask => {
-                    return self.failed_outcome(
+            },
+            other => other,
+        };
+        match policy {
+            ConflictPolicy::Skip => {
+                return skipped_outcome(shared, source, dest, size, "destination exists");
+            }
+            ConflictPolicy::Rename => {
+                dest = claim_unique_destination(shared, &dest);
+            }
+            ConflictPolicy::Overwrite => {
+                if fs::metadata(fs_path(&dest))
+                    .map(|md| md.is_dir())
+                    .unwrap_or(false)
+                {
+                    return failed_outcome(
+                        shared,
                         source,
                         Some(dest),
                         0,
                         None,
-                        "internal error: unresolved conflict policy".to_string(),
+                        "destination exists and is a directory".to_string(),
                     );
                 }
+                clear_readonly(&dest);
+                claim_destination(shared, &dest);
             }
-        }
-
-        if let Some(parent) = dest.parent() {
-            if let Err(e) = fs::create_dir_all(fs_path(parent)) {
-                return self.failed_outcome(
+            // ask_conflict only returns concrete policies; this arm
+            // is defensive so the engine never panics.
+            ConflictPolicy::Ask => {
+                return failed_outcome(
+                    shared,
                     source,
                     Some(dest),
                     0,
                     None,
-                    format!("cannot create destination directory: {e}"),
+                    "internal error: unresolved conflict policy".to_string(),
                 );
             }
         }
-
-        // Move fast path: rename. Same volume this is instant. Any rename
-        // failure (cross-device is the expected one; a locked or existing
-        // destination on Windows behaves the same) falls back to
-        // copy + delete below, and the final outcome reflects that path.
-        if self.spec.operation == Operation::Move && !self.spec.force_move_copy {
-            let pre_hash = if self.spec.verify_mode != VerifyMode::None {
-                match hash_file_controlled(&source, self.spec.verify_mode, Some(&self.control)) {
-                    Ok(Some(hash)) => Some(hash),
-                    Ok(None) => {
-                        return self.cancelled_outcome(source, dest, 0, "cancelled");
-                    }
-                    Err(e) => {
-                        return self.failed_outcome(source, Some(dest), 0, None, e.to_string());
-                    }
-                }
-            } else {
-                None
-            };
-            if fs::rename(fs_path(&source), fs_path(&dest)).is_ok() {
-                return self.finish_rename(source, dest, size, pre_hash);
-            }
-        }
-
-        self.copy_file(source, dest, size)
+    } else {
+        claim_destination(shared, &dest);
     }
 
-    /// Emit [`Event::Conflict`] and block for the caller's decision.
-    /// Returns the concrete policy to apply, or `None` if the job was
-    /// cancelled while waiting. An "apply to all" answer updates
-    /// `effective_policy` so later conflicts do not ask again.
-    fn ask_conflict(
-        &mut self,
-        source: &Path,
-        dest: &Path,
-        source_size: u64,
-    ) -> Option<ConflictPolicy> {
-        let dest_md = fs::metadata(fs_path(dest)).ok();
-        let source_modified = fs::metadata(fs_path(source))
-            .and_then(|md| md.modified())
-            .ok();
-        self.control.prepare_conflict();
-        let _ = self.tx.send(Event::Conflict {
-            source: source.to_path_buf(),
-            destination: dest.to_path_buf(),
-            source_size,
-            destination_size: dest_md.as_ref().map(|md| md.len()).unwrap_or(0),
-            source_modified,
-            destination_modified: dest_md.and_then(|md| md.modified().ok()),
-        });
-        let (decision, apply_to_all) = self.control.wait_conflict()?;
-        let policy = ConflictPolicy::from(decision);
-        if apply_to_all {
-            self.effective_policy = policy;
+    if let Some(parent) = dest.parent() {
+        if let Err(e) = fs::create_dir_all(fs_path(parent)) {
+            return failed_outcome(
+                shared,
+                source,
+                Some(dest),
+                0,
+                None,
+                format!("cannot create destination directory: {e}"),
+            );
         }
-        Some(policy)
     }
 
-    fn finish_rename(
-        &mut self,
-        source: PathBuf,
-        dest: PathBuf,
-        size: u64,
-        pre_hash: Option<String>,
-    ) -> FileOutcome {
-        self.bytes_done += size;
-        self.emit_progress(Some(source.clone()), size, size);
-
-        let mut verified = None;
-        if self.spec.verify_mode != VerifyMode::None {
-            let _ = self.tx.send(Event::Verifying {
-                source: source.clone(),
-                destination: dest.clone(),
-                mode: self.spec.verify_mode,
-            });
-            match hash_file_controlled(&dest, self.spec.verify_mode, Some(&self.control)) {
-                Ok(Some(dest_hash)) => {
-                    let ok = pre_hash.as_deref() == Some(dest_hash.as_str());
-                    let _ = self.tx.send(Event::FileVerified {
-                        source: source.clone(),
-                        destination: dest.clone(),
-                        ok,
-                        mode: self.spec.verify_mode,
-                    });
-                    verified = Some(ok);
-                    if !ok {
-                        return self.failed_outcome(
-                            source,
-                            Some(dest),
-                            size,
-                            verified,
-                            "verification mismatch after move".to_string(),
-                        );
-                    }
-                }
+    // Move fast path: rename. Same volume this is instant. Any rename
+    // failure (cross-device is the expected one; a locked or existing
+    // destination on Windows behaves the same) falls back to
+    // copy + delete below, and the final outcome reflects that path.
+    if shared.spec.operation == Operation::Move && !shared.spec.force_move_copy {
+        let pre_hash = if shared.spec.verify_mode != VerifyMode::None {
+            match hash_file_controlled(&source, shared.spec.verify_mode, Some(&shared.control)) {
+                Ok(Some(hash)) => Some(hash),
                 Ok(None) => {
-                    // Cancelled while hashing; the move itself completed.
-                    verified = None;
+                    return cancelled_outcome(source, dest, 0, "cancelled");
                 }
                 Err(e) => {
-                    return self.failed_outcome(source, Some(dest), size, None, e.to_string());
+                    return failed_outcome(shared, source, Some(dest), 0, None, e.to_string());
                 }
             }
+        } else {
+            None
+        };
+        if fs::rename(fs_path(&source), fs_path(&dest)).is_ok() {
+            return finish_rename(shared, source, dest, size, pre_hash);
         }
+    }
 
-        let _ = self.tx.send(Event::FileDone {
+    copy_file(shared, source, dest, size, buffer)
+}
+
+/// Emit [`Event::Conflict`] and block for the caller's decision,
+/// serialized across workers so only one dialog is ever pending.
+/// Returns the concrete policy to apply, or `None` if the job was
+/// cancelled while waiting. An "apply to all" answer updates the
+/// shared effective policy so later conflicts do not ask again.
+fn ask_conflict(
+    shared: &Shared,
+    source: &Path,
+    dest: &Path,
+    source_size: u64,
+) -> Option<ConflictPolicy> {
+    let _guard = shared.conflict_lock.lock().ok()?;
+    // Another worker's "apply to all" may have resolved the policy
+    // while this file waited for the dialog lock.
+    match shared.policy() {
+        ConflictPolicy::Ask => {}
+        concrete => return Some(concrete),
+    }
+    if shared.is_cancelled() {
+        return None;
+    }
+    let dest_md = fs::metadata(fs_path(dest)).ok();
+    let source_modified = fs::metadata(fs_path(source))
+        .and_then(|md| md.modified())
+        .ok();
+    shared.control.prepare_conflict();
+    let _ = shared.tx.send(Event::Conflict {
+        source: source.to_path_buf(),
+        destination: dest.to_path_buf(),
+        source_size,
+        destination_size: dest_md.as_ref().map(|md| md.len()).unwrap_or(0),
+        source_modified,
+        destination_modified: dest_md.and_then(|md| md.modified().ok()),
+    });
+    let (decision, apply_to_all) = shared.control.wait_conflict()?;
+    let policy = ConflictPolicy::from(decision);
+    if apply_to_all {
+        if let Ok(mut effective) = shared.effective_policy.lock() {
+            *effective = policy;
+        }
+    }
+    Some(policy)
+}
+
+fn finish_rename(
+    shared: &Shared,
+    source: PathBuf,
+    dest: PathBuf,
+    size: u64,
+    pre_hash: Option<String>,
+) -> FileOutcome {
+    shared.bytes_done.fetch_add(size, Ordering::Relaxed);
+    shared.maybe_progress(&source, size, size);
+
+    let mut verified = None;
+    if shared.spec.verify_mode != VerifyMode::None {
+        let _ = shared.tx.send(Event::Verifying {
             source: source.clone(),
             destination: dest.clone(),
-            bytes: size,
+            mode: shared.spec.verify_mode,
         });
-        FileOutcome {
-            source,
-            destination: Some(dest),
-            status: FileStatus::Moved,
-            bytes: size,
-            verified,
-            error: None,
+        match hash_file_controlled(&dest, shared.spec.verify_mode, Some(&shared.control)) {
+            Ok(Some(dest_hash)) => {
+                let ok = pre_hash.as_deref() == Some(dest_hash.as_str());
+                let _ = shared.tx.send(Event::FileVerified {
+                    source: source.clone(),
+                    destination: dest.clone(),
+                    ok,
+                    mode: shared.spec.verify_mode,
+                });
+                verified = Some(ok);
+                if !ok {
+                    return failed_outcome(
+                        shared,
+                        source,
+                        Some(dest),
+                        size,
+                        verified,
+                        "verification mismatch after move".to_string(),
+                    );
+                }
+            }
+            Ok(None) => {
+                // Cancelled while hashing; the move itself completed.
+                verified = None;
+            }
+            Err(e) => {
+                return failed_outcome(shared, source, Some(dest), size, None, e.to_string());
+            }
         }
     }
 
-    fn copy_file(&mut self, source: PathBuf, dest: PathBuf, size: u64) -> FileOutcome {
-        let mut src = match File::open(fs_path(&source)) {
-            Ok(f) => f,
-            Err(e) => {
-                return self.failed_outcome(
-                    source,
-                    Some(dest),
-                    0,
-                    None,
-                    format!("cannot open source: {e}"),
-                );
-            }
-        };
-        let mut dst = match File::create(fs_path(&dest)) {
-            Ok(f) => f,
-            Err(e) => {
-                return self.failed_outcome(
-                    source,
-                    Some(dest),
-                    0,
-                    None,
-                    format!("cannot create destination: {e}"),
-                );
-            }
-        };
+    let _ = shared.tx.send(Event::FileDone {
+        source: source.clone(),
+        destination: dest.clone(),
+        bytes: size,
+    });
+    FileOutcome {
+        source,
+        destination: Some(dest),
+        status: FileStatus::Moved,
+        bytes: size,
+        verified,
+        error: None,
+    }
+}
 
-        let buffer_size = self.spec.buffer_size.clamp(8 * 1024, 16 * 1024 * 1024);
-        let mut buffer = vec![0u8; buffer_size];
-        let mut file_done: u64 = 0;
-        loop {
-            if self.control.wait_while_paused() {
+fn copy_file(
+    shared: &Shared,
+    source: PathBuf,
+    dest: PathBuf,
+    size: u64,
+    buffer: &mut [u8],
+) -> FileOutcome {
+    let mut src = match File::open(fs_path(&source)) {
+        Ok(f) => f,
+        Err(e) => {
+            return failed_outcome(
+                shared,
+                source,
+                Some(dest),
+                0,
+                None,
+                format!("cannot open source: {e}"),
+            );
+        }
+    };
+    let mut dst = match File::create(fs_path(&dest)) {
+        Ok(f) => f,
+        Err(e) => {
+            return failed_outcome(
+                shared,
+                source,
+                Some(dest),
+                0,
+                None,
+                format!("cannot create destination: {e}"),
+            );
+        }
+    };
+
+    let mut file_done: u64 = 0;
+    loop {
+        if shared.control.wait_while_paused() {
+            drop(dst);
+            drop(src);
+            // Partial copies are removed on cancel so a truncated
+            // file never masquerades as a finished one.
+            let _ = fs::remove_file(fs_path(&dest));
+            return cancelled_outcome(source, dest, file_done, "cancelled");
+        }
+        let read = match src.read(buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
                 drop(dst);
                 drop(src);
-                // Partial copies are removed on cancel so a truncated
-                // file never masquerades as a finished one.
                 let _ = fs::remove_file(fs_path(&dest));
-                return self.cancelled_outcome(source, dest, file_done, "cancelled");
-            }
-            let read = match src.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    drop(dst);
-                    drop(src);
-                    let _ = fs::remove_file(fs_path(&dest));
-                    return self.failed_outcome(
-                        source,
-                        Some(dest),
-                        file_done,
-                        None,
-                        format!("read error: {e}"),
-                    );
-                }
-            };
-            if let Err(e) = dst.write_all(&buffer[..read]) {
-                drop(dst);
-                drop(src);
-                let _ = fs::remove_file(fs_path(&dest));
-                return self.failed_outcome(
+                return failed_outcome(
+                    shared,
                     source,
                     Some(dest),
                     file_done,
                     None,
-                    format!("write error: {e}"),
+                    format!("read error: {e}"),
                 );
             }
-            file_done += read as u64;
-            self.bytes_done += read as u64;
-            self.maybe_progress(&source, file_done, size);
-        }
-        if let Err(e) = dst.flush() {
+        };
+        if let Err(e) = dst.write_all(&buffer[..read]) {
             drop(dst);
             drop(src);
             let _ = fs::remove_file(fs_path(&dest));
-            return self.failed_outcome(
+            return failed_outcome(
+                shared,
                 source,
                 Some(dest),
                 file_done,
@@ -510,126 +790,147 @@ impl Runner {
                 format!("write error: {e}"),
             );
         }
-
-        // Preserve timestamps and permissions (best effort: a failure here
-        // does not invalidate the copied bytes).
-        let mut permissions = None;
-        if let Ok(md) = fs::metadata(fs_path(&source)) {
-            if let (Ok(accessed), Ok(modified)) = (md.accessed(), md.modified()) {
-                let _ = dst.set_times(
-                    FileTimes::new()
-                        .set_accessed(accessed)
-                        .set_modified(modified),
-                );
-            }
-            permissions = Some(md.permissions());
-        }
+        file_done += read as u64;
+        shared.bytes_done.fetch_add(read as u64, Ordering::Relaxed);
+        shared.maybe_progress(&source, file_done, size);
+    }
+    if let Err(e) = dst.flush() {
         drop(dst);
         drop(src);
-        if let Some(permissions) = permissions {
-            let _ = fs::set_permissions(fs_path(&dest), permissions);
-        }
-        self.emit_progress(Some(source.clone()), file_done, size);
+        let _ = fs::remove_file(fs_path(&dest));
+        return failed_outcome(
+            shared,
+            source,
+            Some(dest),
+            file_done,
+            None,
+            format!("write error: {e}"),
+        );
+    }
 
-        // Post-copy verification: hash both sides and compare.
-        let mut verified = None;
-        if self.spec.verify_mode != VerifyMode::None {
-            let _ = self.tx.send(Event::Verifying {
-                source: source.clone(),
-                destination: dest.clone(),
-                mode: self.spec.verify_mode,
-            });
-            let src_hash =
-                match hash_file_controlled(&source, self.spec.verify_mode, Some(&self.control)) {
-                    Ok(Some(hash)) => hash,
-                    Ok(None) => {
-                        return self.cancelled_outcome(
-                            source,
-                            dest,
-                            file_done,
-                            "cancelled during verification",
-                        );
-                    }
-                    Err(e) => {
-                        return self.failed_outcome(
-                            source,
-                            Some(dest),
-                            file_done,
-                            None,
-                            e.to_string(),
-                        );
-                    }
-                };
-            let dest_hash =
-                match hash_file_controlled(&dest, self.spec.verify_mode, Some(&self.control)) {
-                    Ok(Some(hash)) => hash,
-                    Ok(None) => {
-                        return self.cancelled_outcome(
-                            source,
-                            dest,
-                            file_done,
-                            "cancelled during verification",
-                        );
-                    }
-                    Err(e) => {
-                        return self.failed_outcome(
-                            source,
-                            Some(dest),
-                            file_done,
-                            None,
-                            e.to_string(),
-                        );
-                    }
-                };
-            let ok = src_hash == dest_hash;
-            let _ = self.tx.send(Event::FileVerified {
-                source: source.clone(),
-                destination: dest.clone(),
-                ok,
-                mode: self.spec.verify_mode,
-            });
-            verified = Some(ok);
-            if !ok {
-                // Destination is kept for inspection; for a move the
-                // source is NOT deleted.
-                return self.failed_outcome(
-                    source,
-                    Some(dest),
-                    file_done,
-                    verified,
-                    "verification mismatch: destination hash differs from source".to_string(),
-                );
-            }
+    // Preserve timestamps and permissions (best effort: a failure here
+    // does not invalidate the copied bytes).
+    let mut permissions = None;
+    if let Ok(md) = src.metadata() {
+        if let (Ok(accessed), Ok(modified)) = (md.accessed(), md.modified()) {
+            let _ = dst.set_times(
+                FileTimes::new()
+                    .set_accessed(accessed)
+                    .set_modified(modified),
+            );
         }
+        permissions = Some(md.permissions());
+    }
+    drop(dst);
+    drop(src);
+    if let Some(permissions) = permissions {
+        let _ = fs::set_permissions(fs_path(&dest), permissions);
+    }
+    shared.maybe_progress(&source, file_done, size);
 
-        if self.spec.operation == Operation::Move {
-            if let Err(e) = fs::remove_file(fs_path(&source)) {
-                return self.failed_outcome(
-                    source,
-                    Some(dest),
-                    file_done,
-                    verified,
-                    format!("copied but could not delete source: {e}"),
-                );
-            }
-        }
-
-        let _ = self.tx.send(Event::FileDone {
+    // Post-copy verification: hash both sides and compare. Runs in the
+    // worker, so verify hashing parallelizes with the copies.
+    let mut verified = None;
+    if shared.spec.verify_mode != VerifyMode::None {
+        let _ = shared.tx.send(Event::Verifying {
             source: source.clone(),
             destination: dest.clone(),
-            bytes: file_done,
+            mode: shared.spec.verify_mode,
         });
-        FileOutcome {
-            source,
-            destination: Some(dest),
-            status: match self.spec.operation {
-                Operation::Copy => FileStatus::Copied,
-                Operation::Move => FileStatus::Moved,
-            },
-            bytes: file_done,
-            verified,
-            error: None,
+        let src_hash =
+            match hash_file_controlled(&source, shared.spec.verify_mode, Some(&shared.control)) {
+                Ok(Some(hash)) => hash,
+                Ok(None) => {
+                    return cancelled_outcome(
+                        source,
+                        dest,
+                        file_done,
+                        "cancelled during verification",
+                    );
+                }
+                Err(e) => {
+                    return failed_outcome(
+                        shared,
+                        source,
+                        Some(dest),
+                        file_done,
+                        None,
+                        e.to_string(),
+                    );
+                }
+            };
+        let dest_hash =
+            match hash_file_controlled(&dest, shared.spec.verify_mode, Some(&shared.control)) {
+                Ok(Some(hash)) => hash,
+                Ok(None) => {
+                    return cancelled_outcome(
+                        source,
+                        dest,
+                        file_done,
+                        "cancelled during verification",
+                    );
+                }
+                Err(e) => {
+                    return failed_outcome(
+                        shared,
+                        source,
+                        Some(dest),
+                        file_done,
+                        None,
+                        e.to_string(),
+                    );
+                }
+            };
+        let ok = src_hash == dest_hash;
+        let _ = shared.tx.send(Event::FileVerified {
+            source: source.clone(),
+            destination: dest.clone(),
+            ok,
+            mode: shared.spec.verify_mode,
+        });
+        verified = Some(ok);
+        if !ok {
+            // Destination is kept for inspection; for a move the
+            // source is NOT deleted.
+            return failed_outcome(
+                shared,
+                source,
+                Some(dest),
+                file_done,
+                verified,
+                "verification mismatch: destination hash differs from source".to_string(),
+            );
         }
+    }
+
+    if shared.spec.operation == Operation::Move {
+        if let Err(e) = fs::remove_file(fs_path(&source)) {
+            return failed_outcome(
+                shared,
+                source,
+                Some(dest),
+                file_done,
+                verified,
+                format!("copied but could not delete source: {e}"),
+            );
+        }
+    }
+
+    let _ = shared.tx.send(Event::FileDone {
+        source: source.clone(),
+        destination: dest.clone(),
+        bytes: file_done,
+    });
+    FileOutcome {
+        source,
+        destination: Some(dest),
+        status: match shared.spec.operation {
+            Operation::Copy => FileStatus::Copied,
+            Operation::Move => FileStatus::Moved,
+        },
+        bytes: file_done,
+        verified,
+        error: None,
     }
 }
 
@@ -651,5 +952,27 @@ fn clear_readonly(path: &Path) {
             permissions.set_readonly(false);
             let _ = fs::set_permissions(fs_path(path), permissions);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec_with(parallel: bool, workers: usize) -> JobSpec {
+        let mut spec = JobSpec::new(vec![], PathBuf::from("/tmp"));
+        spec.parallel_small_files = parallel;
+        spec.parallel_workers = workers;
+        spec
+    }
+
+    #[test]
+    fn worker_count_rules() {
+        assert_eq!(worker_count(&spec_with(false, 0), 100), 1);
+        assert_eq!(worker_count(&spec_with(true, 0), 1), 1);
+        assert_eq!(worker_count(&spec_with(true, 4), 100), 4);
+        assert_eq!(worker_count(&spec_with(true, 64), 3), 3);
+        let auto = worker_count(&spec_with(true, 0), 100);
+        assert!((2..=8).contains(&auto), "auto workers {auto}");
     }
 }

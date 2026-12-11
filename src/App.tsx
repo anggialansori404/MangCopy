@@ -75,6 +75,7 @@ const DEFAULT_SETTINGS: Settings = {
   autoCheckUpdates: true,
   interceptCtrlV: false,
   startWithWindows: false,
+  parallelSmallFiles: true,
 };
 
 const EMPTY_QUEUE: QueueSnapshot = {

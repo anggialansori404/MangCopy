@@ -1,8 +1,8 @@
 //! MangCopy CLI harness: exercises the engine from the terminal.
 //!
 //! Usage:
-//!   mangcopy copy   [--verify crc32|sha256] [--on-conflict overwrite|skip|rename|ask] <src...> <dest-dir>
-//!   mangcopy move   [--verify crc32|sha256] [--on-conflict overwrite|skip|rename|ask] <src...> <dest-dir>
+//!   mangcopy copy   [--verify crc32|sha256] [--on-conflict overwrite|skip|rename|ask] [--no-parallel] <src...> <dest-dir>
+//!   mangcopy move   [--verify crc32|sha256] [--on-conflict overwrite|skip|rename|ask] [--no-parallel] <src...> <dest-dir>
 //!   mangcopy verify [--verify crc32|sha256] <src> <dest>
 //!
 //! Exit codes: 0 = full success, 2 = completed with skipped/failed files
@@ -21,8 +21,8 @@ fn usage() -> ExitCode {
     eprintln!(
         "MangCopy — fast, reliable file copying\n\n\
          Usage:\n  \
-         mangcopy copy   [--verify crc32|sha256] [--on-conflict overwrite|skip|rename|ask] <src...> <dest-dir>\n  \
-         mangcopy move   [--verify crc32|sha256] [--on-conflict overwrite|skip|rename|ask] <src...> <dest-dir>\n  \
+         mangcopy copy   [--verify crc32|sha256] [--on-conflict overwrite|skip|rename|ask] [--no-parallel] <src...> <dest-dir>\n  \
+         mangcopy move   [--verify crc32|sha256] [--on-conflict overwrite|skip|rename|ask] [--no-parallel] <src...> <dest-dir>\n  \
          mangcopy verify [--verify crc32|sha256] <src> <dest>\n\n\
          Exit codes: 0 success, 2 completed with warnings / mismatch, 1 hard failure"
     );
@@ -80,6 +80,7 @@ fn main() -> ExitCode {
         VerifyMode::None
     };
     let mut conflict_policy = ConflictPolicy::Overwrite;
+    let mut parallel_small_files = true;
     let mut positional: Vec<PathBuf> = Vec::new();
 
     let mut i = 1;
@@ -122,6 +123,7 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            "--no-parallel" => parallel_small_files = false,
             "--help" | "-h" => return usage(),
             _ if arg.starts_with("--") => {
                 eprintln!("unknown flag: {arg}");
@@ -153,6 +155,7 @@ fn main() -> ExitCode {
     };
     spec.conflict_policy = conflict_policy;
     spec.verify_mode = verify_mode;
+    spec.parallel_small_files = parallel_small_files;
     run_job(spec)
 }
 

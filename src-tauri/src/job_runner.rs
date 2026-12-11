@@ -259,7 +259,7 @@ pub(crate) fn launch_queued_job(app: AppHandle, job: QueuedJob) {
         finish_and_advance(&app);
         return;
     };
-    let spec = match validate_request(&request) {
+    let mut spec = match validate_request(&request) {
         Ok(spec) => spec,
         Err(error) => {
             let _ = app.emit("app-error", error);
@@ -267,6 +267,7 @@ pub(crate) fn launch_queued_job(app: AppHandle, job: QueuedJob) {
             return;
         }
     };
+    spec.parallel_small_files = current_settings(&app).parallel_small_files;
     let planned_files = plan_files(&spec.sources, &spec.destination_dir)
         .into_iter()
         .map(|file| PlannedFileDto {

@@ -35,30 +35,6 @@ pub(crate) fn fs_path(path: &Path) -> PathBuf {
     to_long_path(path)
 }
 
-/// First free destination for the Rename conflict policy:
-/// `file.txt` -> `file (1).txt` -> `file (2).txt` ...
-/// (This is also what "keep both" means; the two names are the same policy.)
-pub(crate) fn unique_destination(dest: &Path) -> PathBuf {
-    if std::fs::symlink_metadata(fs_path(dest)).is_err() {
-        return dest.to_path_buf();
-    }
-    let stem = dest
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".to_string());
-    let ext = dest
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
-    for n in 1..u64::MAX {
-        let candidate = dest.with_file_name(format!("{stem} ({n}){ext}"));
-        if std::fs::symlink_metadata(fs_path(&candidate)).is_err() {
-            return candidate;
-        }
-    }
-    dest.to_path_buf()
-}
-
 /// True when both paths resolve to the same file (guards against copying a
 /// file onto itself, which would truncate the source).
 pub(crate) fn same_file(a: &Path, b: &Path) -> bool {

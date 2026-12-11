@@ -690,3 +690,240 @@ fn paste_into_existing_file_ask_overwrite_finishes() {
         contents
     );
 }
+
+// ---------- parallel small-file copy (v0.8.0) ----------
+
+fn write_small_tree(root: &Path, count: usize, size: usize) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for i in 0..count {
+        let path = root.join(format!("dir{:02}/file{:04}.bin", i % 10, i));
+        let contents = vec![(i % 251) as u8; size];
+        write_file(&path, &contents);
+        paths.push(path);
+    }
+    paths
+}
+
+#[test]
+fn parallel_many_small_files_contents_and_report_order() {
+    let tmp = tempdir();
+    let src = tmp.path().join("tree");
+    let sources = write_small_tree(&src, 300, 4096);
+    let dest = tmp.path().join("out");
+    let report = run_job_blocking(spec(vec![src.clone()], &dest)).unwrap();
+    assert_eq!(report.count(FileStatus::Copied), 300);
+    assert_eq!(report.bytes_done, 300 * 4096);
+    // Deterministic report order = plan order (sorted walk), regardless
+    // of worker completion order.
+    let mut expected = sources.clone();
+    expected.sort();
+    let reported: Vec<PathBuf> = report.outcomes.iter().map(|o| o.source.clone()).collect();
+    assert_eq!(reported, expected);
+    for (i, source) in sources.iter().enumerate() {
+        let rel = source.strip_prefix(&src).unwrap();
+        let copied = fs::read(dest.join("tree").join(rel)).unwrap();
+        assert_eq!(copied, vec![(i % 251) as u8; 4096], "file {i}");
+    }
+}
+
+#[test]
+fn parallel_mixed_small_and_large_files() {
+    let tmp = tempdir();
+    let src = tmp.path().join("tree");
+    write_small_tree(&src, 50, 8192);
+    // Above the 8 MiB threshold: sequential streaming path.
+    write_pattern_file(&src.join("big.bin"), 9 * 1024 * 1024);
+    write_small_tree(&src.join("after"), 20, 8192);
+    let dest = tmp.path().join("out");
+    let report = run_job_blocking(spec(vec![src], &dest)).unwrap();
+    assert_eq!(report.count(FileStatus::Copied), 71);
+    assert_eq!(report.bytes_done, report.total_bytes);
+    let big = dest.join("tree/big.bin");
+    assert_eq!(fs::metadata(&big).unwrap().len(), 9 * 1024 * 1024);
+    assert_eq!(
+        hash_file(&big, VerifyMode::Sha256).unwrap(),
+        hash_file(&tmp.path().join("tree/big.bin"), VerifyMode::Sha256).unwrap()
+    );
+}
+
+#[test]
+fn parallel_conflict_rename_gives_unique_names() {
+    let tmp = tempdir();
+    let src = tmp.path().join("tree");
+    write_small_tree(&src, 40, 1024);
+    let dest = tmp.path().join("out");
+    // Pre-existing destination tree: every file conflicts.
+    write_small_tree(&dest.join("tree"), 40, 16);
+    let mut job = spec(vec![src], &dest);
+    job.conflict_policy = ConflictPolicy::Rename;
+    let report = run_job_blocking(job).unwrap();
+    assert_eq!(report.count(FileStatus::Copied), 40);
+    // Each original kept, each copy renamed exactly once: no worker
+    // handed out a duplicate " (1)" name.
+    let mut renamed = 0;
+    for outcome in &report.outcomes {
+        let destination = outcome.destination.as_ref().unwrap();
+        assert!(destination.exists(), "{}", destination.display());
+        assert!(destination
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains(" (1)"));
+        renamed += 1;
+    }
+    assert_eq!(renamed, 40);
+}
+
+#[test]
+fn parallel_conflict_skip_and_overwrite() {
+    for (policy, status, expected_len) in [
+        (ConflictPolicy::Skip, FileStatus::Skipped, 16usize),
+        (ConflictPolicy::Overwrite, FileStatus::Copied, 1024usize),
+    ] {
+        let tmp = tempdir();
+        let src = tmp.path().join("tree");
+        write_small_tree(&src, 30, 1024);
+        let dest = tmp.path().join("out");
+        write_small_tree(&dest.join("tree"), 30, 16);
+        let mut job = spec(vec![src], &dest);
+        job.conflict_policy = policy;
+        let report = run_job_blocking(job).unwrap();
+        assert_eq!(report.count(status), 30, "{policy:?}");
+        let sample = dest.join("tree/dir00/file0000.bin");
+        assert_eq!(fs::metadata(sample).unwrap().len() as usize, expected_len);
+    }
+}
+
+#[test]
+fn parallel_ask_is_serialized_and_apply_to_all() {
+    let tmp = tempdir();
+    let src = tmp.path().join("tree");
+    write_small_tree(&src, 40, 1024);
+    let dest = tmp.path().join("out");
+    write_small_tree(&dest.join("tree"), 40, 16);
+    // One answer with apply-to-all must cover every conflict: dialogs
+    // are serialized, and waiting workers re-check the policy.
+    let (report, conflicts) = run_ask_job(
+        ask_spec(vec![src], &dest),
+        vec![ConflictAnswer::Decide(ConflictDecision::Overwrite, true)],
+    );
+    assert_eq!(conflicts, 1);
+    assert_eq!(report.count(FileStatus::Copied), 40);
+}
+
+#[test]
+fn parallel_duplicate_destinations_last_wins() {
+    let tmp = tempdir();
+    let a = tmp.path().join("a/file.txt");
+    let b = tmp.path().join("b/file.txt");
+    write_file(&a, b"from a");
+    write_file(&b, b"from b, the later source");
+    let dest = tmp.path().join("out");
+    // Same destination from two sources: deferred sequential pass
+    // preserves last-wins instead of interleaved parallel writes.
+    let report = run_job_blocking(spec(vec![a, b], &dest)).unwrap();
+    assert_eq!(report.count(FileStatus::Copied), 2);
+    assert_eq!(
+        fs::read(dest.join("file.txt")).unwrap(),
+        b"from b, the later source"
+    );
+}
+
+#[test]
+fn parallel_error_skip_keeps_job_going() {
+    let tmp = tempdir();
+    let src = tmp.path().join("tree");
+    write_small_tree(&src, 30, 1024);
+    // Broken symlink: planned as Failed among the small files.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(src.join("does-not-exist"), src.join("broken-link")).unwrap();
+    let dest = tmp.path().join("out");
+    let report = run_job_blocking(spec(vec![src], &dest)).unwrap();
+    assert_eq!(report.count(FileStatus::Copied), 30);
+    #[cfg(unix)]
+    {
+        assert_eq!(report.count(FileStatus::Failed), 1);
+        assert_eq!(report.failures().len(), 1);
+    }
+}
+
+#[test]
+fn parallel_move_deletes_sources_after_copy() {
+    let tmp = tempdir();
+    let src = tmp.path().join("tree");
+    let sources = write_small_tree(&src, 60, 2048);
+    let dest = tmp.path().join("out");
+    let mut job = spec(vec![src], &dest);
+    job.operation = Operation::Move;
+    job.force_move_copy = true; // copy+delete path, not rename
+    job.verify_mode = VerifyMode::Crc32;
+    let report = run_job_blocking(job).unwrap();
+    assert_eq!(report.count(FileStatus::Moved), 60);
+    assert!(report.outcomes.iter().all(|o| o.verified == Some(true)));
+    for source in &sources {
+        assert!(!source.exists(), "source left behind: {}", source.display());
+    }
+}
+
+#[test]
+fn parallel_verify_crc32_all_files() {
+    let tmp = tempdir();
+    let src = tmp.path().join("tree");
+    write_small_tree(&src, 80, 4096);
+    let dest = tmp.path().join("out");
+    let mut job = spec(vec![src], &dest);
+    job.verify_mode = VerifyMode::Crc32;
+    let report = run_job_blocking(job).unwrap();
+    assert_eq!(report.count(FileStatus::Copied), 80);
+    assert!(report.outcomes.iter().all(|o| o.verified == Some(true)));
+}
+
+#[test]
+fn parallel_cancel_stops_and_reports_every_file() {
+    let tmp = tempdir();
+    let src = tmp.path().join("tree");
+    write_small_tree(&src, 400, 1024 * 1024);
+    let dest = tmp.path().join("out");
+    let running = start_job(spec(vec![src], &dest));
+    running.control.cancel();
+    let report = running.join().unwrap();
+    assert!(report.cancelled);
+    assert_eq!(report.outcomes.len(), report.total_files);
+    assert!(report.count(FileStatus::Cancelled) > 0);
+}
+
+#[test]
+fn parallel_pause_and_resume() {
+    let tmp = tempdir();
+    let src = tmp.path().join("tree");
+    write_small_tree(&src, 300, 1024 * 1024);
+    let dest = tmp.path().join("out");
+    let running = start_job(spec(vec![src], &dest));
+    running.control.pause();
+    std::thread::sleep(Duration::from_millis(400));
+    // No JobFinished while paused.
+    let mut finished = false;
+    while let Ok(event) = running.events.try_recv() {
+        if matches!(event, Event::JobFinished { .. }) {
+            finished = true;
+        }
+    }
+    assert!(!finished, "job finished while paused");
+    running.control.resume();
+    let report = running.join().unwrap();
+    assert_eq!(report.count(FileStatus::Copied), 300);
+    assert!(!report.cancelled);
+}
+
+#[test]
+fn parallel_disabled_still_copies() {
+    let tmp = tempdir();
+    let src = tmp.path().join("tree");
+    write_small_tree(&src, 50, 4096);
+    let dest = tmp.path().join("out");
+    let mut job = spec(vec![src], &dest);
+    job.parallel_small_files = false;
+    let report = run_job_blocking(job).unwrap();
+    assert_eq!(report.count(FileStatus::Copied), 50);
+    assert_eq!(report.bytes_done, 50 * 4096);
+}
