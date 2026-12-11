@@ -69,18 +69,23 @@ jobs:
           Copy-Item target/release/MangCopy.exe "release-assets/MangCopy-$version-x64.exe"
           Copy-Item target/release/MangCopyShell.dll "release-assets/MangCopyShell-$version-x64.dll"
 
-          $updaterZip = Get-ChildItem "target/release/bundle/nsis/*.nsis.zip" | Select-Object -First 1
-          if (-not $updaterZip) { throw "Updater bundle (.nsis.zip) was not produced" }
-          $updaterSig = "$($updaterZip.FullName).sig"
-          if (-not (Test-Path $updaterSig)) { throw "Updater signature (.nsis.zip.sig) was not produced" }
-          Copy-Item $updaterZip.FullName release-assets/
+          # Tauri v2 native updater format: the NSIS installer itself is
+          # the update bundle, signed as <setup>.exe.sig (the .nsis.zip
+          # wrapping was the v1 format / createUpdaterArtifacts:
+          # "v1Compatible").
+          $setupName = "MangCopy_${version}_x64-setup.exe"
+          $updaterSig = "target/release/bundle/nsis/$setupName.sig"
+          if (-not (Test-Path $updaterSig)) {
+            Get-ChildItem "target/release/bundle/nsis" | ForEach-Object { $_.Name }
+            throw "Updater signature ($setupName.sig) was not produced"
+          }
           Copy-Item $updaterSig release-assets/
 
           $notes = git tag -l $tag --format='%(contents)' | Out-String
           if (-not $notes.Trim()) { $notes = "MangCopy $tag" }
           $notes.Trim() | Out-File -Encoding utf8 release-notes.md
 
-          $url = "https://github.com/${{ github.repository }}/releases/download/$tag/$($updaterZip.Name)"
+          $url = "https://github.com/${{ github.repository }}/releases/download/$tag/$setupName"
           node scripts/make-latest-json.mjs `
             --version $version `
             --notes $notes.Trim() `

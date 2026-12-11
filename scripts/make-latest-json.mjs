@@ -8,8 +8,8 @@
  *   node scripts/make-latest-json.mjs \
  *     --version 0.5.0 \
  *     --notes "Release notes text" \
- *     --url https://github.com/anggialansori404/MangCopy/releases/download/v0.5.0/MangCopy_0.5.0_x64-setup.nsis.zip \
- *     --signature-file path/to/MangCopy_0.5.0_x64-setup.nsis.zip.sig \
+ *     --url https://github.com/anggialansori404/MangCopy/releases/download/v0.5.0/MangCopy_0.5.0_x64-setup.exe \
+ *     --signature-file path/to/MangCopy_0.5.0_x64-setup.exe.sig \
  *     --out latest.json
  * (--pub-date defaults to now, RFC 3339.)
  */
