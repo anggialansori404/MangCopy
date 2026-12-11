@@ -42,14 +42,28 @@ export function formatDateTime(unixMs: number | null): string {
   });
 }
 
+/**
+ * Human-facing path: strip Windows extended-length prefixes so
+ * `\\?\D:\Film\a.mkv` shows as `D:\Film\a.mkv` and
+ * `\\?\UNC\server\share\a` as `\\server\share\a`.
+ * Display only — never feed the result back into file operations.
+ */
+export function displayPath(path: string): string {
+  return path
+    .replace(/^[\\/]{2}[?.][\\/]UNC[\\/]/i, "\\\\")
+    .replace(/^[\\/]{2}[?.][\\/]/, "")
+    .replace(/[\\/]{2}[?.][\\/]UNC[\\/]/gi, "\\\\")
+    .replace(/[\\/]{2}[?.][\\/]/g, "");
+}
+
 export function baseName(path: string): string {
-  const trimmed = path.replace(/[\\/]+$/, "");
+  const trimmed = displayPath(path).replace(/[\\/]+$/, "");
   const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
   return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
 }
 
 export function parentDir(path: string): string {
-  const trimmed = path.replace(/[\\/]+$/, "");
+  const trimmed = displayPath(path).replace(/[\\/]+$/, "");
   const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
   return idx > 0 ? trimmed.slice(0, idx) : trimmed;
 }

@@ -5,7 +5,7 @@ import type {
   QueueSnapshot,
   VerifyMode,
 } from "../lib/api";
-import { formatDuration, humanBytes, humanSpeed, parentDir, shortHash } from "../lib/format";
+import { displayPath, formatDuration, humanBytes, humanSpeed, parentDir, shortHash } from "../lib/format";
 import JobsSidebar from "./JobsSidebar";
 import type { FileRow, Progress } from "../views/CopyView";
 
@@ -172,8 +172,8 @@ export default function ProgressView(props: ProgressViewProps) {
                 ? "Moving"
                 : "Copying"}
         </span>
-        <span className="progress-path" title={currentRow?.source}>
-          {currentRow ? currentRow.source : "Preparing…"}
+        <span className="progress-path" title={currentRow ? displayPath(currentRow.source) : undefined}>
+          {currentRow ? displayPath(currentRow.source) : "Preparing…"}
         </span>
         <span className="progress-meta tnum">
           {Math.min(currentIndex + 1, rows.length)} / {rows.length}
@@ -191,8 +191,8 @@ export default function ProgressView(props: ProgressViewProps) {
       </div>
       <div className="progress-line">
         <span className="progress-chip">Target</span>
-        <span className="progress-path" title={targetPath}>
-          {targetPath}
+        <span className="progress-path" title={displayPath(targetPath)}>
+          {displayPath(targetPath)}
         </span>
         <span className="progress-meta tnum">
           {paused ? "paused" : humanSpeed(speed)}
@@ -399,8 +399,8 @@ export default function ProgressView(props: ProgressViewProps) {
                         <i className={`bi ${icon} status-icon ${className}`} aria-hidden />
                         <i className="bi bi-file-earmark row-icon" aria-hidden />
                         <div className="row-main">
-                          <div className="row-name progress-row-name" title={row.source}>
-                            {row.source}
+                          <div className="row-name progress-row-name" title={displayPath(row.source)}>
+                            {displayPath(row.source)}
                           </div>
                           {mismatch && (
                             <div className="row-note warn">
@@ -410,9 +410,9 @@ export default function ProgressView(props: ProgressViewProps) {
                           {!mismatch && row.note && row.status !== "done" && (
                             <div
                               className={`row-note${row.status === "skipped" ? " warn" : ""}`}
-                              title={row.note}
+                              title={displayPath(row.note)}
                             >
-                              {row.note}
+                              {displayPath(row.note)}
                             </div>
                           )}
                         </div>
@@ -446,7 +446,7 @@ export default function ProgressView(props: ProgressViewProps) {
               <div className="tab-panel">
                 <div className="detail-grid">
                   <span>Destination</span>
-                  <b title={destination}>{destination}</b>
+                  <b title={displayPath(destination)}>{displayPath(destination)}</b>
                   <span>Operation</span>
                   <b>{operation === "move" ? "Move" : "Copy"}</b>
                   <span>Total size</span>
@@ -516,7 +516,7 @@ export default function ProgressView(props: ProgressViewProps) {
                   {jobLog.length === 0 ? (
                     <div className="muted">No log entries yet.</div>
                   ) : (
-                    jobLog.map((line, i) => <div key={i}>{line}</div>)
+                    jobLog.map((line, i) => <div key={i}>{displayPath(line)}</div>)
                   )}
                 </div>
               </div>

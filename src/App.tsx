@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import {
+  currentMonitor,
+  getCurrentWindow,
+  LogicalPosition,
+  LogicalSize,
+} from "@tauri-apps/api/window";
 import { exit } from "@tauri-apps/plugin-process";
 import { AppBanners } from "./components/AppBanners";
 import { Toolbar, type ToolbarMenuItem, type View } from "./components/Toolbar";
@@ -20,6 +25,12 @@ import {
 import HistoryView from "./components/HistoryView";
 import ProgressView from "./components/ProgressView";
 import { phaseForQueueSnapshot, progressVisible as isProgressVisible } from "./lib/phase";
+import {
+  sizeForTransition,
+  windowModeFor,
+  type WindowMode,
+  type WindowSize,
+} from "./lib/windowSize";
 import QueueView from "./components/QueueView";
 import SettingsView from "./components/SettingsView";
 import {
@@ -171,7 +182,9 @@ export default function App() {
   rowsRef.current = rows;
   const progressRef = useRef(progress);
   progressRef.current = progress;
-  const savedWindowSizeRef = useRef<{ width: number; height: number } | null>(null);
+  const savedWindowSizeRef = useRef<WindowSize | null>(null);
+  const windowModeRef = useRef<WindowMode>("normal");
+  const windowSizeTokenRef = useRef(0);
   const appendLog = useCallback((line: string) => {
     const stamp = new Date().toLocaleTimeString();
     setJobLog((prev) => [...prev.slice(-499), `${stamp}  ${line}`]);
@@ -815,30 +828,63 @@ export default function App() {
     void getCurrentWindow().setTitle(title).catch(() => {});
   }, [phase, pctForTitle, speed, paused]);
 
-  // Expanded progress grows the window; collapsing or finishing
-  // restores the size the user had before.
+  // Window size follows the mode (approved mockups): compact
+  // progress fits its content height with no dead area, expanded
+  // grows for sidebar + file list, and setup/queue/history/settings
+  // restore the user's normal size. Applied on transitions only, so
+  // a manual resize inside one mode is never fought.
+  const windowMode = windowModeFor(
+    isProgressVisible(view, phase, report !== null),
+    progressExpanded,
+  );
   useEffect(() => {
-    const win = getCurrentWindow();
-    if ((phase === "running" || phase === "done") && progressExpanded) {
-      void (async () => {
-        try {
-          const size = await win.innerSize();
-          const scale = await win.scaleFactor();
-          const logical = { width: size.width / scale, height: size.height / scale };
-          if (!savedWindowSizeRef.current) savedWindowSizeRef.current = logical;
-          await win.setSize(
-            new LogicalSize(Math.max(logical.width, 1000), Math.max(logical.height, 620)),
+    const from = windowModeRef.current;
+    if (from === windowMode) return;
+    windowModeRef.current = windowMode;
+    const token = ++windowSizeTokenRef.current;
+    void (async () => {
+      try {
+        const win = getCurrentWindow();
+        if (await win.isMaximized()) return;
+        const [size, scale, position, monitor] = await Promise.all([
+          win.innerSize(),
+          win.scaleFactor(),
+          win.outerPosition(),
+          currentMonitor(),
+        ]);
+        if (token !== windowSizeTokenRef.current) return;
+        const current = { width: size.width / scale, height: size.height / scale };
+        const { target, savedNormal } = sizeForTransition(
+          from,
+          windowMode,
+          current,
+          savedWindowSizeRef.current,
+        );
+        savedWindowSizeRef.current = savedNormal;
+        if (!target) return;
+        await win.setSize(new LogicalSize(target.width, target.height));
+        // Keep the window centered on its previous spot, clamped to
+        // the monitor work area so it never jumps off-screen.
+        let x = position.x + ((current.width - target.width) * scale) / 2;
+        let y = position.y + ((current.height - target.height) * scale) / 2;
+        if (monitor) {
+          const area = monitor.workArea;
+          x = Math.min(
+            Math.max(x, area.position.x),
+            Math.max(area.position.x, area.position.x + area.size.width - target.width * scale),
           );
-        } catch {
-          /* window sizing is cosmetic */
+          y = Math.min(
+            Math.max(y, area.position.y),
+            Math.max(area.position.y, area.position.y + area.size.height - target.height * scale),
+          );
         }
-      })();
-    } else if (savedWindowSizeRef.current) {
-      const saved = savedWindowSizeRef.current;
-      savedWindowSizeRef.current = null;
-      void win.setSize(new LogicalSize(saved.width, saved.height)).catch(() => {});
-    }
-  }, [phase, progressExpanded]);
+        if (token !== windowSizeTokenRef.current) return;
+        await win.setPosition(new LogicalPosition(x / scale, y / scale));
+      } catch {
+        /* window sizing is cosmetic */
+      }
+    })();
+  }, [windowMode]);
 
   // On-finish countdown banner ticker.
   useEffect(() => {

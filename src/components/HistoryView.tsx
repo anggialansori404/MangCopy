@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { HistoryEntry } from "../lib/api";
-import { baseName, formatDateTime, formatDuration, humanBytes } from "../lib/format";
+import { baseName, displayPath, formatDateTime, formatDuration, humanBytes } from "../lib/format";
 
 interface Props {
   entries: HistoryEntry[];
@@ -91,8 +91,8 @@ export default function HistoryView({
                         {entry.verifyMode !== "none" ? `, ${entry.verified} verified` : ""} ·{" "}
                         {humanBytes(entry.bytesDone)} in {formatDuration(entry.durationMs / 1000)}
                       </span>
-                      <span className="row-sub" title={entry.destinationDir}>
-                        to {entry.destinationDir}
+                      <span className="row-sub" title={displayPath(entry.destinationDir)}>
+                        to {displayPath(entry.destinationDir)}
                       </span>
                     </button>
                     <span className={`outcome-tag outcome-${entry.outcome}`}>{entry.outcome}</span>
@@ -117,8 +117,8 @@ export default function HistoryView({
                       </div>
                       <div className="history-sources">
                         {entry.sources.slice(0, 8).map((source) => (
-                          <div key={source} title={source}>
-                            {source}
+                          <div key={source} title={displayPath(source)}>
+                            {displayPath(source)}
                           </div>
                         ))}
                         {entry.sources.length > 8 && (
@@ -131,8 +131,8 @@ export default function HistoryView({
                             Failures ({entry.failures.length})
                           </div>
                           {entry.failures.map((failure) => (
-                            <div key={failure.source} title={failure.source}>
-                              <b>{baseName(failure.source)}</b> — {failure.error}
+                            <div key={failure.source} title={displayPath(failure.source)}>
+                              <b>{baseName(failure.source)}</b> — {displayPath(failure.error)}
                             </div>
                           ))}
                         </div>

@@ -1,5 +1,5 @@
 import type { HistoryEntry, Operation, QueueSnapshot } from "../lib/api";
-import { baseName, humanBytes, parentDir } from "../lib/format";
+import { baseName, displayPath, humanBytes, parentDir } from "../lib/format";
 import type { FileRow, Progress } from "../views/CopyView";
 
 interface JobsSidebarProps {
@@ -62,13 +62,13 @@ export default function JobsSidebar({
             />
           </div>
           <div className="job-card-row">
-            <span title={currentRow?.source}>
+            <span title={currentRow ? displayPath(currentRow.source) : undefined}>
               {currentRow ? parentDir(currentRow.source) + "\\" : "—"}
             </span>
             <span className="tnum">{rows.length}</span>
           </div>
           <div className="job-card-row">
-            <span title={destination}>{destination}</span>
+            <span title={displayPath(destination)}>{displayPath(destination)}</span>
             <span className="tnum">{humanBytes(progress.bytesTotal)}</span>
           </div>
         </div>
@@ -109,7 +109,9 @@ export default function JobsSidebar({
             </span>
           </div>
           <div className="job-card-row">
-            <span>{job.request?.destinationDir ?? ""}</span>
+            <span title={job.request ? displayPath(job.request.destinationDir) : undefined}>
+              {job.request ? displayPath(job.request.destinationDir) : ""}
+            </span>
             <span />
           </div>
         </div>
@@ -138,13 +140,13 @@ export default function JobsSidebar({
             <div className="progress-fill done" style={{ width: "100%" }} />
           </div>
           <div className="job-card-row">
-            <span title={lastDone.sources.join(", ")}>
+            <span title={lastDone.sources.map(displayPath).join(", ")}>
               {lastDone.sources.map((s) => baseName(s)).join(", ")}
             </span>
             <span className="tnum">{lastDone.totalFiles}</span>
           </div>
           <div className="job-card-row">
-            <span title={lastDone.destinationDir}>{lastDone.destinationDir}</span>
+            <span title={displayPath(lastDone.destinationDir)}>{displayPath(lastDone.destinationDir)}</span>
             <span className="tnum">{humanBytes(lastDone.totalBytes)}</span>
           </div>
         </div>

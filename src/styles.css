@@ -1207,10 +1207,14 @@ button {
 }
 
 .progress-compact {
+  /* Fills the fitted compact window (820x300, mockup p1): rows,
+     bars and controls spread over the full height, no dead area. */
+  flex: 1;
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding-top: 4px;
+  justify-content: space-evenly;
+  gap: 10px;
+  padding: 6px 2px 4px;
 }
 
 .progress-line {
@@ -1222,9 +1226,9 @@ button {
 
 .progress-chip {
   flex: none;
-  min-width: 78px;
+  min-width: 84px;
   text-align: center;
-  padding: 4px 8px;
+  padding: 6px 10px;
   border-radius: 6px;
   background: var(--surface-alt);
   color: var(--muted);
@@ -1268,7 +1272,8 @@ button {
 }
 
 .progress-btn {
-  min-width: 104px;
+  min-width: 112px;
+  min-height: 36px;
   justify-content: center;
 }
 

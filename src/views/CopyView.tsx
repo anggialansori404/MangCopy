@@ -11,7 +11,7 @@ import {
   type SourceInfo,
   type VerifyMode,
 } from "../lib/api";
-import { baseName, formatDuration, humanBytes, humanSpeed, parentDir } from "../lib/format";
+import { baseName, displayPath, formatDuration, humanBytes, humanSpeed, parentDir } from "../lib/format";
 
 export type Phase = "setup" | "running" | "done";
 
@@ -133,10 +133,10 @@ export function CopyView(props: CopyViewProps) {
                         aria-hidden
                       />
                       <div className="row-main">
-                        <div className="row-name" title={s.path}>
+                        <div className="row-name" title={displayPath(s.path)}>
                           {s.name}
                         </div>
-                        <div className="row-sub" title={s.path}>
+                        <div className="row-sub" title={displayPath(s.path)}>
                           {parentDir(s.path)}
                         </div>
                       </div>
@@ -394,18 +394,18 @@ export function CopyView(props: CopyViewProps) {
                       aria-hidden
                     />
                     <div className="row-main">
-                      <div className="row-name" title={row.source}>
+                      <div className="row-name" title={displayPath(row.source)}>
                         {baseName(row.source)}
                       </div>
                       {row.note ? (
                         <div
                           className={`row-note${row.status === "skipped" ? " warn" : ""}`}
-                          title={row.note}
+                          title={displayPath(row.note)}
                         >
-                          {row.note}
+                          {displayPath(row.note)}
                         </div>
                       ) : (
-                        <div className="row-sub" title={row.destination}>
+                        <div className="row-sub" title={displayPath(row.destination)}>
                           {parentDir(row.destination)}
                         </div>
                       )}

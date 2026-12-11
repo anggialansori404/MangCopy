@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { ConflictDecision, ConflictEvent } from "../lib/api";
-import { baseName, formatDateTime, humanBytes, parentDir } from "../lib/format";
+import { baseName, displayPath, formatDateTime, humanBytes, parentDir } from "../lib/format";
 
 interface Props {
   conflict: ConflictEvent;
@@ -47,7 +47,7 @@ export default function ConflictDialog({ conflict, onResolve, onCancelJob }: Pro
             </div>
             <div className="conflict-size">{humanBytes(sourceSize)}</div>
             <div className="conflict-meta">{formatDateTime(sourceModifiedMs)}</div>
-            <div className="conflict-path" title={source}>
+            <div className="conflict-path" title={displayPath(source)}>
               {parentDir(source)}
             </div>
           </div>
@@ -61,7 +61,7 @@ export default function ConflictDialog({ conflict, onResolve, onCancelJob }: Pro
             </div>
             <div className="conflict-size">{humanBytes(destinationSize)}</div>
             <div className="conflict-meta">{formatDateTime(destinationModifiedMs)}</div>
-            <div className="conflict-path" title={destination}>
+            <div className="conflict-path" title={displayPath(destination)}>
               {parentDir(destination)}
             </div>
           </div>

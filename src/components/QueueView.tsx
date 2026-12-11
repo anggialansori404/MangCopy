@@ -1,5 +1,5 @@
 import type { QueueSnapshot, QueuedJob } from "../lib/api";
-import { baseName, humanBytes } from "../lib/format";
+import { baseName, displayPath, humanBytes } from "../lib/format";
 
 interface Props {
   queue: QueueSnapshot;
@@ -22,7 +22,8 @@ function jobOperation(job: QueuedJob): string {
 }
 
 function jobDestination(job: QueuedJob): string {
-  return job.request?.destinationDir ?? job.launch?.destinationDir ?? "Destination not chosen yet";
+  const dir = job.request?.destinationDir ?? job.launch?.destinationDir;
+  return dir ? displayPath(dir) : "Destination not chosen yet";
 }
 
 function originLabel(origin: string): string {
@@ -101,7 +102,7 @@ export default function QueueView({
                     aria-hidden
                   />
                   <div className="row-main">
-                    <div className="row-name" title={sources.join("\n")}>
+                    <div className="row-name" title={sources.map(displayPath).join("\n")}>
                       {jobOperation(job) === "move" ? "Move" : "Copy"} {jobTitle(job)}
                     </div>
                     <div className="row-sub" title={jobDestination(job)}>

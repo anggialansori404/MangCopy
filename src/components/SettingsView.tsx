@@ -10,7 +10,7 @@ import {
   type VerifyMode,
 } from "../lib/api";
 import type { UpdateUiState } from "../lib/updater";
-import { humanBytes } from "../lib/format";
+import { displayPath, humanBytes } from "../lib/format";
 
 interface Props {
   settings: Settings;
@@ -315,8 +315,8 @@ export default function SettingsView({
                 <div className="settings-message">{shellStatus.message}</div>
               )}
               {shellStatus?.dllPath && (
-                <div className="settings-path" title={shellStatus.dllPath}>
-                  {shellStatus.dllPath}
+                <div className="settings-path" title={displayPath(shellStatus.dllPath)}>
+                  {displayPath(shellStatus.dllPath)}
                 </div>
               )}
             </div>
