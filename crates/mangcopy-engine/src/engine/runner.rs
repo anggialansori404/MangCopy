@@ -1,8 +1,10 @@
+//! Job execution: copy/move loop, conflicts, verification, progress.
+
 use std::fs::{self, File, FileTimes};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::hash::hash_file_controlled;
 use crate::paths::{fs_path, same_file, unique_destination};
@@ -11,306 +13,24 @@ use crate::{
     VerifyMode,
 };
 
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+use super::plan::{Plan, WorkItem};
+use super::PROGRESS_INTERVAL;
 
-enum WorkItem {
-    CreateDir(PathBuf),
-    File {
-        source: PathBuf,
-        destination: PathBuf,
-        size: u64,
-    },
-    Failed {
-        source: PathBuf,
-        error: String,
-    },
-    Skipped {
-        source: PathBuf,
-        reason: String,
-    },
-}
-
-struct Plan {
-    items: Vec<WorkItem>,
-    total_files: usize,
-    total_bytes: u64,
-}
-
-pub(crate) fn run_job(spec: JobSpec, control: JobControl, tx: Sender<Event>) -> JobReport {
-    let started = Instant::now();
-
-    if let Err(e) = fs::create_dir_all(fs_path(&spec.destination_dir)) {
-        let outcomes: Vec<FileOutcome> = spec
-            .sources
-            .iter()
-            .map(|source| FileOutcome {
-                source: source.clone(),
-                destination: None,
-                status: FileStatus::Failed,
-                bytes: 0,
-                verified: None,
-                error: Some(format!(
-                    "cannot create destination directory {}: {e}",
-                    spec.destination_dir.display()
-                )),
-            })
-            .collect();
-        let report = JobReport {
-            total_files: outcomes.len(),
-            outcomes,
-            total_bytes: 0,
-            bytes_done: 0,
-            cancelled: false,
-            elapsed: started.elapsed(),
-        };
-        let _ = tx.send(Event::JobStarted {
-            total_files: report.total_files,
-            total_bytes: 0,
-        });
-        for outcome in &report.outcomes {
-            let _ = tx.send(Event::FileFailed {
-                source: outcome.source.clone(),
-                error: outcome.error.clone().unwrap_or_default(),
-            });
-        }
-        let _ = tx.send(Event::JobFinished {
-            report: report.clone(),
-        });
-        return report;
-    }
-
-    let plan = plan(&spec);
-    let mut runner = Runner {
-        effective_policy: spec.conflict_policy,
-        spec,
-        control,
-        tx,
-        total_bytes: plan.total_bytes,
-        bytes_done: 0,
-        last_progress: Instant::now() - PROGRESS_INTERVAL,
-        cancelled: false,
-    };
-    runner.run(plan, started)
-}
-
-pub(crate) fn planned_files(
-    sources: &[PathBuf],
-    destination_dir: &Path,
-) -> Vec<crate::PlannedFile> {
-    let spec = JobSpec::new(sources.to_vec(), destination_dir.to_path_buf());
-    plan(&spec)
-        .items
-        .into_iter()
-        .filter_map(|item| match item {
-            WorkItem::File {
-                source,
-                destination,
-                size,
-            } => Some(crate::PlannedFile {
-                source,
-                destination,
-                size,
-            }),
-            _ => None,
-        })
-        .collect()
-}
-
-fn plan(spec: &JobSpec) -> Plan {
-    let mut items = Vec::new();
-    let mut total_files = 0usize;
-    let mut total_bytes = 0u64;
-    for source in &spec.sources {
-        expand_source(
-            source,
-            &spec.destination_dir,
-            &mut items,
-            &mut total_files,
-            &mut total_bytes,
-        );
-    }
-    Plan {
-        items,
-        total_files,
-        total_bytes,
-    }
-}
-
-fn expand_source(
-    source: &Path,
-    destination_dir: &Path,
-    items: &mut Vec<WorkItem>,
-    total_files: &mut usize,
-    total_bytes: &mut u64,
-) {
-    let metadata = match fs::metadata(fs_path(source)) {
-        Ok(md) => md,
-        Err(e) => {
-            *total_files += 1;
-            items.push(WorkItem::Failed {
-                source: source.to_path_buf(),
-                error: format!("cannot read source: {e}"),
-            });
-            return;
-        }
-    };
-
-    let name = match source.file_name() {
-        Some(name) => name.to_os_string(),
-        None => {
-            *total_files += 1;
-            items.push(WorkItem::Failed {
-                source: source.to_path_buf(),
-                error: "source has no file name".to_string(),
-            });
-            return;
-        }
-    };
-
-    if metadata.is_dir() {
-        let is_symlink = fs::symlink_metadata(fs_path(source))
-            .map(|md| md.file_type().is_symlink())
-            .unwrap_or(false);
-        if is_symlink {
-            *total_files += 1;
-            items.push(WorkItem::Skipped {
-                source: source.to_path_buf(),
-                reason: "directory symlinks are not traversed".to_string(),
-            });
-            return;
-        }
-        // Guard against copying a directory into itself, which would
-        // recurse forever as new folders appear inside the source.
-        if let (Ok(src_canon), Ok(dest_canon)) = (
-            fs::canonicalize(fs_path(source)),
-            fs::canonicalize(fs_path(destination_dir)),
-        ) {
-            if dest_canon.join(&name).starts_with(&src_canon) {
-                *total_files += 1;
-                items.push(WorkItem::Failed {
-                    source: source.to_path_buf(),
-                    error: "destination is inside the source directory".to_string(),
-                });
-                return;
-            }
-        }
-        walk_dir(
-            source,
-            &destination_dir.join(&name),
-            items,
-            total_files,
-            total_bytes,
-        );
-    } else {
-        *total_files += 1;
-        *total_bytes += metadata.len();
-        items.push(WorkItem::File {
-            source: source.to_path_buf(),
-            destination: destination_dir.join(&name),
-            size: metadata.len(),
-        });
-    }
-}
-
-fn walk_dir(
-    source_dir: &Path,
-    dest_dir: &Path,
-    items: &mut Vec<WorkItem>,
-    total_files: &mut usize,
-    total_bytes: &mut u64,
-) {
-    items.push(WorkItem::CreateDir(dest_dir.to_path_buf()));
-    let entries = match fs::read_dir(fs_path(source_dir)) {
-        Ok(entries) => entries,
-        Err(e) => {
-            items.push(WorkItem::Failed {
-                source: source_dir.to_path_buf(),
-                error: format!("cannot list directory: {e}"),
-            });
-            return;
-        }
-    };
-    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-    paths.sort();
-
-    for path in paths {
-        let name = match path.file_name() {
-            Some(name) => name.to_os_string(),
-            None => continue,
-        };
-        let dest = dest_dir.join(&name);
-        let link_md = match fs::symlink_metadata(fs_path(&path)) {
-            Ok(md) => md,
-            Err(e) => {
-                *total_files += 1;
-                items.push(WorkItem::Failed {
-                    source: path,
-                    error: format!("cannot stat: {e}"),
-                });
-                continue;
-            }
-        };
-        if link_md.file_type().is_symlink() {
-            match fs::metadata(fs_path(&path)) {
-                Ok(md) if md.is_file() => {
-                    *total_files += 1;
-                    *total_bytes += md.len();
-                    items.push(WorkItem::File {
-                        source: path,
-                        destination: dest,
-                        size: md.len(),
-                    });
-                }
-                Ok(_) => {
-                    *total_files += 1;
-                    items.push(WorkItem::Skipped {
-                        source: path,
-                        reason: "directory symlinks are not traversed".to_string(),
-                    });
-                }
-                Err(e) => {
-                    *total_files += 1;
-                    items.push(WorkItem::Failed {
-                        source: path,
-                        error: format!("broken symlink: {e}"),
-                    });
-                }
-            }
-        } else if link_md.is_dir() {
-            walk_dir(&path, &dest, items, total_files, total_bytes);
-        } else if link_md.is_file() {
-            *total_files += 1;
-            *total_bytes += link_md.len();
-            items.push(WorkItem::File {
-                source: path,
-                destination: dest,
-                size: link_md.len(),
-            });
-        } else {
-            *total_files += 1;
-            items.push(WorkItem::Skipped {
-                source: path,
-                reason: "special file (not a regular file)".to_string(),
-            });
-        }
-    }
-}
-
-struct Runner {
-    spec: JobSpec,
+pub(super) struct Runner {
+    pub(super) spec: JobSpec,
     /// Starts as `spec.conflict_policy`; an "apply to all" conflict
     /// answer replaces it for the rest of the job.
-    effective_policy: ConflictPolicy,
-    control: JobControl,
-    tx: Sender<Event>,
-    total_bytes: u64,
-    bytes_done: u64,
-    last_progress: Instant,
-    cancelled: bool,
+    pub(super) effective_policy: ConflictPolicy,
+    pub(super) control: JobControl,
+    pub(super) tx: Sender<Event>,
+    pub(super) total_bytes: u64,
+    pub(super) bytes_done: u64,
+    pub(super) last_progress: Instant,
+    pub(super) cancelled: bool,
 }
 
 impl Runner {
-    fn run(&mut self, plan: Plan, started: Instant) -> JobReport {
+    pub(super) fn run(&mut self, plan: Plan, started: Instant) -> JobReport {
         let _ = self.tx.send(Event::JobStarted {
             total_files: plan.total_files,
             total_bytes: plan.total_bytes,
