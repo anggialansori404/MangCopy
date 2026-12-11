@@ -7,7 +7,7 @@ Explorer pain points: a job never aborts because of one locked file, copies
 can pause and resume mid-file, and every copied file can be verified by
 checksum so you *know* the copy is intact.
 
-> **Status: v0.7.0 — compact classic menu bar UI.** File/Edit/View/Tools/Help
+> **Status: v0.8.0 — parallel small-file copy.** Files under 8 MiB copy through a worker pool (Settings → Copy engine, on by default). Compact classic menu bar UI. File/Edit/View/Tools/Help
 > menus, operation auto-detected from Ctrl+C/Ctrl+X. Optional resident tray
 > mode intercepts Ctrl+V in Explorer (and on the desktop) when the clipboard
 > holds files, opening MangCopy's paste dialog instead of the default
@@ -16,7 +16,7 @@ checksum so you *know* the copy is intact.
 > Job queue, history, settings, and Explorer shell integration (right-click
 > **Copy/Move with MangCopy...** and **Paste with MangCopy**; per-user
 > registration toggle, no admin needed; on Windows 11 the entries live
-> under "Show more options") are in. The engine is tested (90 tests,
+> under "Show more options") are in. The engine is tested (103 tests,
 > clippy clean, 5 GiB copy with SHA-256 verification proven). Version tags
 > publish a GitHub Release with the versioned NSIS installer
 > (`MangCopy_<version>_x64-setup.exe`, with Terms & Conditions), portable
@@ -35,6 +35,7 @@ Ctrl+V flow and fixes what happens after you press paste.
 | **One bad file** | Whole job stops with an error dialog | File is logged and skipped, job continues, failed files offered for retry at the end |
 | **Pause / resume** | Pause exists, but closing the dialog loses everything | Pause/resume mid-file per job; jobs wait in a queue instead of dying |
 | **Multiple pastes** | Run in parallel and thrash the disk | Sequential job queue — one job at a time, full disk speed each |
+| **Many small files** | Copied one by one; per-file overhead dominates | Parallel worker pool for files under 8 MiB — measured ~1.5× faster on thousands of small files |
 | **Copy integrity** | No verification; corruption is silent | Optional CRC32 (fast) or SHA-256 (strict) post-copy verification per file |
 | **Conflicts** | Asked one by one, mid-job | Overwrite / skip / rename / ask, with "apply to all" decided up front |
 | **Ctrl+C vs Ctrl+X** | You must remember what you pressed | Operation auto-detected from the clipboard — copy stays Copy, cut becomes Move, no re-selecting |
@@ -48,7 +49,11 @@ Ctrl+V flow and fixes what happens after you press paste.
 
 MangCopy does not claim magic raw speed: for a single large file, both
 Explorer and MangCopy are bounded by your disk/USB/network throughput.
-Where MangCopy wins time in practice is everything around the transfer —
+The one measured raw-speed win is many small files: the parallel worker
+pool copied 2,000 × 64 KiB files ~1.5× faster than sequential copying in
+our benchmark (`cargo run --release -p mangcopy-engine --example
+bench_small_files`). Everywhere else, MangCopy wins time around the
+transfer —
 sequential queueing instead of parallel disk thrashing, no restarting a
 failed job from zero, and conflict decisions made once instead of
 babysitting dialogs. Verification (CRC32/SHA-256) is intentionally slower
@@ -112,6 +117,7 @@ one real end-to-end copy demonstrating it:
 4. ✅ Shell integration (Explorer context menu Copy/Move/Paste with MangCopy,
    single-instance launch args, opt-in Ctrl+V interception)
 5. ✅ Compact menu-bar UI polish + operation auto-detect (v0.7.0)
+6. ✅ Parallel small-file copy with benchmark (v0.8.0)
 
 Full specification and acceptance criteria: [PLAN.md](PLAN.md).
 
