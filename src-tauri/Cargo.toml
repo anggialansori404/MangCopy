@@ -31,7 +31,7 @@ mangcopy-engine = { path = "../crates/mangcopy-engine" }
 [target.'cfg(windows)'.dependencies]
 # Tray support is Windows-only here so Linux builds do not need the
 # appindicator system libraries; the setting is a no-op elsewhere.
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
 clipboard-win = "5.4"
 winreg = "0.56"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
