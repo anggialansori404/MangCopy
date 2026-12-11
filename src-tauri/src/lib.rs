@@ -6,7 +6,12 @@
 //! are recorded to history before the queue advances. All copy logic
 //! lives in the engine crate; queue decisions live in [`queue`].
 
+mod autostart;
 mod launch;
+// Pure intercept decision logic is only called from the Windows hook
+// implementation (and unit tests); silence dead-code elsewhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod paste_intercept;
 mod queue;
 mod shell_integration;
 mod storage;
@@ -48,6 +53,12 @@ struct AppState {
     /// done state if a `jobFinished` event is ever lost in transit
     /// (the UI must never sit at 100% in the running view forever).
     last_finished: Mutex<Option<LastFinishedDto>>,
+    /// Running Ctrl+V intercept hook + worker, when the setting is on.
+    intercept: Mutex<Option<paste_intercept::InterceptHandle>>,
+    /// Source lists of intercepted cut-paste (move) jobs. When such a
+    /// job finishes successfully the clipboard is cleared, matching
+    /// Explorer; on cancel/failure it is left untouched.
+    pending_cut_clear: Mutex<Vec<Vec<String>>>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -623,6 +634,7 @@ fn launch_queued_job(app: AppHandle, job: QueuedJob) {
         }
         if let Some(report) = report.as_ref() {
             record_history(&app, &job, report);
+            maybe_clear_cut_clipboard(&app, &job, report);
             if !report.cancelled && current_settings(&app).completion_sound {
                 completion_beep();
             }
@@ -921,6 +933,16 @@ fn update_settings(
     settings: Settings,
 ) -> Result<Settings, String> {
     let settings = settings.normalized();
+    let previous = current_settings(&app);
+    // Apply OS-level side effects before persisting: if the hook or
+    // the autostart entry cannot be installed, the toggle fails
+    // visibly and the stored settings stay as they were.
+    if settings.start_with_windows != previous.start_with_windows {
+        autostart::set_start_with_windows(settings.start_with_windows)?;
+    }
+    if settings.intercept_ctrl_v != previous.intercept_ctrl_v {
+        set_intercept_enabled(&app, settings.intercept_ctrl_v)?;
+    }
     if let Ok(mut current) = state.settings.lock() {
         *current = settings.clone();
     }
@@ -929,7 +951,9 @@ fn update_settings(
             storage::save_settings(&paths.settings, &settings)?;
         }
     }
-    update_tray_visibility(&app, settings.close_to_tray);
+    // Interception implies tray residency: the hook only lives while
+    // the process does, so the tray icon must be reachable.
+    update_tray_visibility(&app, settings.close_to_tray || settings.intercept_ctrl_v);
     let _ = app.emit("settings-changed", settings.clone());
     Ok(settings)
 }
@@ -1020,6 +1044,78 @@ fn queue_launch(app: &AppHandle, job: LaunchJobDto) {
         let _ = app.emit("app-notice", "Explorer job added to the queue.");
     } else {
         push_launch_inbox(app, job, false);
+    }
+}
+
+/// An intercepted Ctrl+V, resolved by the intercept worker into a
+/// ready paste job. Cut-paste (move) sources are remembered so the
+/// clipboard can be cleared after a successful job, like Explorer.
+fn on_intercept_paste(app: &AppHandle, job: LaunchJobDto) {
+    if job.operation.as_deref() == Some("move") && !job.sources.is_empty() {
+        if let Ok(mut pending) = app.state::<AppState>().pending_cut_clear.lock() {
+            pending.push(job.sources.clone());
+        }
+    }
+    focus_main_window(app);
+    queue_launch(app, job);
+}
+
+/// Start or stop the Ctrl+V intercept hook to match `enabled`.
+/// Starting is synchronous: hook-install failure is returned so the
+/// settings toggle can surface it instead of failing silently.
+fn set_intercept_enabled(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let mut slot = state
+        .intercept
+        .lock()
+        .map_err(|_| "state poisoned".to_string())?;
+    if enabled && slot.is_none() {
+        let handle_app = app.clone();
+        let handle = paste_intercept::start(move |job| {
+            on_intercept_paste(&handle_app, job);
+        })?;
+        *slot = Some(handle);
+    } else if !enabled {
+        if let Some(handle) = slot.take() {
+            handle.stop();
+        }
+    }
+    Ok(())
+}
+
+/// After a move job finishes, clear the clipboard if it was an
+/// intercepted cut-paste that completed fully successfully. Cancel,
+/// failures, or skips leave the clipboard untouched so the user can
+/// paste again. The pending entry is dropped either way once matched.
+fn maybe_clear_cut_clipboard(app: &AppHandle, job: &QueuedJob, report: &JobReport) {
+    let Some(request) = job.request.as_ref() else {
+        return;
+    };
+    if request.operation != "move" {
+        return;
+    }
+    let matched = {
+        let state = app.state::<AppState>();
+        let Ok(mut pending) = state.pending_cut_clear.lock() else {
+            return;
+        };
+        let mut request_sorted: Vec<&String> = request.sources.iter().collect();
+        request_sorted.sort();
+        let position = pending.iter().position(|sources| {
+            let mut sources_sorted: Vec<&String> = sources.iter().collect();
+            sources_sorted.sort();
+            sources_sorted == request_sorted
+        });
+        position.map(|index| pending.remove(index))
+    };
+    let Some(sources) = matched else {
+        return;
+    };
+    let fully_successful = !report.cancelled
+        && report.count(FileStatus::Failed) == 0
+        && report.count(FileStatus::Skipped) == 0;
+    if fully_successful {
+        paste_intercept::clear_clipboard_if_matches(&sources);
     }
 }
 
@@ -1174,9 +1270,42 @@ pub fn run() {
         .manage(state)
         .setup(|app| {
             init_storage(app.handle());
-            let close_to_tray = current_settings(app.handle()).close_to_tray;
-            if let Err(error) = create_tray(app.handle(), close_to_tray) {
+            let settings = current_settings(app.handle());
+            let tray_visible = settings.close_to_tray || settings.intercept_ctrl_v;
+            if let Err(error) = create_tray(app.handle(), tray_visible) {
                 eprintln!("MangCopy: could not create the tray icon: {error}");
+            }
+            if settings.start_with_windows {
+                // Refresh the Run entry so it follows the exe if the
+                // install location changed since it was enabled.
+                if let Err(error) = autostart::set_start_with_windows(true) {
+                    eprintln!("MangCopy: could not refresh autostart entry: {error}");
+                }
+            }
+            if settings.intercept_ctrl_v {
+                if let Err(error) = set_intercept_enabled(app.handle(), true) {
+                    eprintln!("MangCopy: could not start Ctrl+V interception: {error}");
+                    let _ = app.handle().emit(
+                        "app-error",
+                        format!(
+                            "Could not start Ctrl+V interception ({error}). \
+                             The setting has been turned off."
+                        ),
+                    );
+                    // Reflect reality in the stored settings.
+                    let mut corrected = settings.clone();
+                    corrected.intercept_ctrl_v = false;
+                    let state = app.state::<AppState>();
+                    if let Ok(mut current) = state.settings.lock() {
+                        *current = corrected.clone();
+                    }
+                    if let Ok(paths) = state.storage_paths.lock() {
+                        if let Some(paths) = paths.as_ref() {
+                            let _ = storage::save_settings(&paths.settings, &corrected);
+                        }
+                    }
+                    let _ = app.handle().emit("settings-changed", corrected);
+                }
             }
             Ok(())
         })
@@ -1192,7 +1321,11 @@ pub fn run() {
                     // so the app can never become unreachable. A
                     // relaunch while hidden restores via the
                     // single-instance callback (focus_main_window).
-                    if current_settings(app).close_to_tray && ensure_tray(app) {
+                    // Ctrl+V interception implies residency: closing
+                    // hides to tray while it is on; Quit from the tray
+                    // menu stops interception with the process.
+                    let settings = current_settings(app);
+                    if (settings.close_to_tray || settings.intercept_ctrl_v) && ensure_tray(app) {
                         api.prevent_close();
                         let _ = window.hide();
                     }

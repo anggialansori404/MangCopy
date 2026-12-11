@@ -255,6 +255,8 @@ export interface Settings {
   completionSound: boolean;
   closeToTray: boolean;
   autoCheckUpdates: boolean;
+  interceptCtrlV: boolean;
+  startWithWindows: boolean;
 }
 
 export function getSettings(): Promise<Settings> {

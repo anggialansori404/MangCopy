@@ -72,6 +72,8 @@ const DEFAULT_SETTINGS: Settings = {
   completionSound: false,
   closeToTray: false,
   autoCheckUpdates: true,
+  interceptCtrlV: false,
+  startWithWindows: false,
 };
 
 const EMPTY_QUEUE: QueueSnapshot = {

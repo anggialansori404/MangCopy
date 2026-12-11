@@ -176,9 +176,46 @@ export default function SettingsView({
 
       <section>
         <div className="section-label">
-          <span>Explorer</span>
+          <span>Explorer integration</span>
         </div>
         <div className="panel settings-panel">
+          <div className="settings-row">
+            <div className="settings-text">
+              <div className="settings-label">Intercept Ctrl+V in Explorer</div>
+              <div className="settings-desc">
+                Pressing Ctrl+V in an Explorer folder window or on the desktop opens
+                MangCopy's paste dialog instead of the default Windows paste. Cut files
+                paste as a move; copied files paste as a copy. Ctrl+V everywhere else —
+                browsers, editors, text fields — is never touched, and the job still
+                waits for you to press Start.
+              </div>
+              <div className="settings-desc">
+                MangCopy must keep running for this to work: closing the window hides it
+                to the system tray while interception is on, and Quit from the tray menu
+                stops interception. Windows only.
+              </div>
+            </div>
+            <Switch
+              label="Intercept Ctrl+V in Explorer"
+              checked={settings.interceptCtrlV}
+              onChange={(checked) => patch({ interceptCtrlV: checked })}
+            />
+          </div>
+          <div className="settings-row">
+            <div className="settings-text">
+              <div className="settings-label">Start MangCopy with Windows</div>
+              <div className="settings-desc">
+                Launch MangCopy at sign-in so Ctrl+V interception and the tray icon are
+                available without opening the app first. Registered for your user
+                account only. Windows only.
+              </div>
+            </div>
+            <Switch
+              label="Start MangCopy with Windows"
+              checked={settings.startWithWindows}
+              onChange={(checked) => patch({ startWithWindows: checked })}
+            />
+          </div>
           <div className="settings-row">
             <div className="settings-text">
               <div className="settings-label">Explorer context menu</div>

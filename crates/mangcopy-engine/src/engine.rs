@@ -924,7 +924,10 @@ fn clear_readonly(path: &Path) {
                 use std::os::unix::fs::PermissionsExt;
                 permissions.set_mode(permissions.mode() | 0o200);
             }
+            // Windows: clears the readonly attribute; the Unix
+            // world-writable concern behind this lint does not apply.
             #[cfg(not(unix))]
+            #[allow(clippy::permissions_set_readonly_false)]
             permissions.set_readonly(false);
             let _ = fs::set_permissions(fs_path(path), permissions);
         }

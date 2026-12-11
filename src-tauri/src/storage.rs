@@ -30,6 +30,12 @@ pub struct Settings {
     /// only; never downloads without the user asking).
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Intercept Ctrl+V in Explorer folder windows / on the desktop
+    /// and open MangCopy's paste dialog instead of the default paste.
+    /// Opt-in; implies tray residency while on. Windows only.
+    pub intercept_ctrl_v: bool,
+    /// Launch MangCopy at Windows sign-in (per-user Run key).
+    pub start_with_windows: bool,
 }
 
 impl Default for Settings {
@@ -42,6 +48,8 @@ impl Default for Settings {
             completion_sound: false,
             close_to_tray: false,
             auto_check_updates: true,
+            intercept_ctrl_v: false,
+            start_with_windows: false,
         }
     }
 }
@@ -233,6 +241,8 @@ mod tests {
             completion_sound: true,
             close_to_tray: true,
             auto_check_updates: false,
+            intercept_ctrl_v: true,
+            start_with_windows: true,
         };
         save_settings(&path, &settings).expect("save settings");
         assert_eq!(load_settings(&path), settings);
@@ -247,6 +257,9 @@ mod tests {
         assert_eq!(loaded.default_conflict_policy, "ask");
         assert_eq!(loaded.theme, "system");
         assert!(loaded.queue_auto_advance);
+        // New opt-in fields default off for pre-existing settings files.
+        assert!(!loaded.intercept_ctrl_v);
+        assert!(!loaded.start_with_windows);
         let _ = fs::remove_dir_all(dir);
     }
 
