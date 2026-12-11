@@ -43,17 +43,18 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          "MANGCOPY_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append
           Copy-Item target/release/MangCopy.exe "target/release/MangCopy-$version-x64.exe"
           Get-ChildItem target/release/bundle/nsis/*.exe | ForEach-Object { $_.Name }
       - name: Upload NSIS installer
         uses: actions/upload-artifact@v4
         with:
-          name: MangCopy-nsis-installer
+          name: MangCopy_${{ env.MANGCOPY_VERSION }}_x64-setup
           path: target/release/bundle/nsis/*.exe
           if-no-files-found: error
       - name: Upload raw executable
         uses: actions/upload-artifact@v4
         with:
-          name: MangCopy-exe
+          name: MangCopy-${{ env.MANGCOPY_VERSION }}-x64-exe
           path: target/release/MangCopy-*-x64.exe
           if-no-files-found: error
