@@ -12,22 +12,23 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Ole::IOleWindow;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationValuePattern, TreeScope_Descendants,
-    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_EditControlTypeId,
-    UIA_ValuePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationSelectionItemPattern,
+    IUIAutomationValuePattern, TreeScope_Descendants, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_SelectionItemPatternId,
+    UIA_TabItemControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, Folder, Folder2, IShellBrowser, IShellFolderViewDual, IShellWindows,
     IWebBrowserApp, SHGetKnownFolderPath, SID_STopLevelBrowser, ShellWindows, KF_FLAG_DEFAULT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, GetGUIThreadInfo, GetParent, GetWindowThreadProcessId,
-    IsChild, IsWindowVisible, GUITHREADINFO,
+    EnumChildWindows, GetClassNameW, GetGUIThreadInfo, GetParent, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsChild, IsWindowVisible, GUITHREADINFO,
 };
 
 use super::decision::{
-    choose_shell_window_with_reason, choose_uia_destination, file_url_to_path,
-    normalize_folder_path, ShellWindowCandidate,
+    choose_uia_destination, choose_with_active_signals, file_url_to_path, normalize_folder_path,
+    ActiveTabSignals, ShellWindowCandidate, TabItemSignal,
 };
 
 /// `SID_SShellBrowser` ({000214E2-0000-0000-C000-000000000046}):
@@ -51,7 +52,8 @@ pub(super) struct FolderDiag {
     pub visible_views: usize,
     /// Matching entries that yielded a filesystem path.
     pub with_path: usize,
-    /// How the destination was resolved: "com", "uia", "unresolved".
+    /// How the destination was resolved: "com", "signal", "uia",
+    /// "unresolved".
     pub method: &'static str,
     /// Per-candidate / fallback detail lines for the log.
     pub lines: Vec<String>,
@@ -62,8 +64,10 @@ pub(super) struct FolderDiag {
 ///
 /// Windows 11 tabs share one frame HWND, so every matching entry
 /// is collected and the active tab is chosen from discriminating
-/// signals (keyboard focus, visible shell view, visible tab
-/// window) via [`choose_shell_window_with_reason`]. When COM
+/// signals via [`choose_with_active_signals`]: name signals
+/// (frame title, selected UIA tab item, focus tab-window title —
+/// the signals that work when the shell view has no `IOleWindow`)
+/// plus the boolean shell-view signals as corroboration. When
 /// selection is ambiguous, the foreground window's address bar is
 /// read through UI Automation. Anything still unresolved returns
 /// `None` and the caller opens the GUI in needs-setup state
@@ -76,8 +80,10 @@ pub(super) fn explorer_folder_for_hwnd(target_hwnd: isize) -> (Option<String>, F
     let frame = HWND(target_hwnd as *mut core::ffi::c_void);
     let focus_hwnd = foreground_focus_hwnd(frame);
     let visible_tabs = visible_tab_windows(frame);
+    let frame_title = window_text(frame);
     diag.lines.push(format!(
-        "folder probe: frame=0x{target_hwnd:x} focus={} visible_tab_windows={} [{}]",
+        "folder probe: frame=0x{target_hwnd:x} focus={} visible_tab_windows={} [{}] \
+         frame_title={}",
         focus_hwnd
             .map(|hwnd| format!("0x{hwnd:x}"))
             .unwrap_or_else(|| "<none>".to_string()),
@@ -85,6 +91,38 @@ pub(super) fn explorer_folder_for_hwnd(target_hwnd: isize) -> (Option<String>, F
         visible_tabs
             .iter()
             .map(|hwnd| format!("0x{hwnd:x}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        frame_title
+            .as_deref()
+            .map(|title| format!("\"{title}\""))
+            .unwrap_or_else(|| "<none>".to_string())
+    ));
+    let (focus_tab_title, focus_chain, focus_tab_hwnd) = focus_tab_info(frame, focus_hwnd);
+    diag.lines.push(format!(
+        "focus ancestor: chain={} tab_hwnd={} tab_title={}",
+        if focus_chain.is_empty() {
+            "<none>".to_string()
+        } else {
+            focus_chain.join(">")
+        },
+        focus_tab_hwnd
+            .map(|hwnd| format!("0x{hwnd:x}"))
+            .unwrap_or_else(|| "<none>".to_string()),
+        focus_tab_title
+            .as_deref()
+            .map(|title| format!("\"{title}\""))
+            .unwrap_or_else(|| "<none>".to_string())
+    ));
+    let defviews = defview_windows(frame, focus_hwnd);
+    diag.lines.push(format!(
+        "defview windows={} [{}]",
+        defviews.len(),
+        defviews
+            .iter()
+            .map(|(hwnd, visible, contains_focus)| format!(
+                "0x{hwnd:x} visible={visible} contains_focus={contains_focus}"
+            ))
             .collect::<Vec<_>>()
             .join(", ")
     ));
@@ -154,18 +192,38 @@ pub(super) fn explorer_folder_for_hwnd(target_hwnd: isize) -> (Option<String>, F
     diag.visible_views = candidates.iter().filter(|c| c.view_visible).count();
     diag.with_path = candidates.iter().filter(|c| c.path.is_some()).count();
 
-    let (chosen, reason) = choose_shell_window_with_reason(&candidates);
+    // Name signals only matter when several candidates compete;
+    // skip the UIA tab probe for a sole candidate.
+    let competing = candidates
+        .iter()
+        .filter(|candidate| candidate.hwnd_matches && candidate.path.is_some())
+        .count();
+    let tab_items = if competing > 1 {
+        uia_tab_items(frame, &mut diag.lines)
+    } else {
+        Vec::new()
+    };
+    let signals = ActiveTabSignals {
+        frame_title,
+        tab_items,
+        focus_tab_title,
+    };
+    let selection = choose_with_active_signals(&candidates, &signals);
+    diag.lines.extend(selection.signal_lines);
     diag.lines.push(format!(
-        "candidate selection: chosen={} reason={reason}",
-        chosen
+        "candidate selection: chosen={} reason={}",
+        selection
+            .chosen
             .map(|index| index.to_string())
-            .unwrap_or_else(|| "<none>".to_string())
+            .unwrap_or_else(|| "<none>".to_string()),
+        selection.reason
     ));
-    let destination = chosen
+    let destination = selection
+        .chosen
         .and_then(|index| candidates[index].path.clone())
         .filter(|path| Path::new(path).is_dir());
     if let Some(destination) = destination {
-        diag.method = "com";
+        diag.method = selection.method;
         return (Some(destination), diag);
     }
 
@@ -309,6 +367,100 @@ fn window_class(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buffer[..length as usize])
 }
 
+/// Window text (title) of `hwnd`, `None` when empty/unavailable.
+/// The Explorer frame title is the active tab's folder display
+/// name (or full path with that Explorer option on); a
+/// `ShellTabWindowClass` window's text is its tab title.
+fn window_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let length = GetWindowTextLengthW(hwnd);
+        if length <= 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; length as usize + 1];
+        let copied = GetWindowTextW(hwnd, &mut buffer);
+        if copied <= 0 {
+            return None;
+        }
+        let text = String::from_utf16_lossy(&buffer[..copied as usize]);
+        let text = text.trim().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+/// Walk from the keyboard-focus window up to the frame, collecting
+/// the class chain and the first `ShellTabWindowClass` ancestor's
+/// title — the tab the user is actually interacting with.
+fn focus_tab_info(
+    frame: HWND,
+    focus_hwnd: Option<isize>,
+) -> (Option<String>, Vec<String>, Option<isize>) {
+    let Some(focus) = focus_hwnd else {
+        return (None, Vec::new(), None);
+    };
+    let mut chain: Vec<String> = Vec::new();
+    let mut tab_title = None;
+    let mut tab_hwnd = None;
+    let mut current = HWND(focus as *mut core::ffi::c_void);
+    for _ in 0..16 {
+        let class = window_class(current);
+        if class == "ShellTabWindowClass" && tab_hwnd.is_none() {
+            tab_hwnd = Some(current.0 as isize);
+            tab_title = window_text(current);
+        }
+        chain.push(if class.is_empty() {
+            "?".to_string()
+        } else {
+            class
+        });
+        if current == frame {
+            break;
+        }
+        match unsafe { GetParent(current) } {
+            Ok(parent) if !parent.0.is_null() => current = parent,
+            _ => break,
+        }
+    }
+    (tab_title, chain, tab_hwnd)
+}
+
+/// `SHELLDLL_DefView` child windows of the frame with visibility
+/// and focus containment — diagnostic signal for which tab's
+/// view is live.
+fn defview_windows(frame: HWND, focus_hwnd: Option<isize>) -> Vec<(isize, bool, bool)> {
+    struct Collect {
+        focus: Option<isize>,
+        found: Vec<(isize, bool, bool)>,
+    }
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = unsafe { &mut *(lparam.0 as *mut Collect) };
+        if window_class(hwnd) == "SHELLDLL_DefView" {
+            let contains_focus = state.focus.is_some_and(|focus| {
+                focus == hwnd.0 as isize
+                    || unsafe { IsChild(hwnd, HWND(focus as *mut core::ffi::c_void)).as_bool() }
+            });
+            state.found.push((
+                hwnd.0 as isize,
+                unsafe { IsWindowVisible(hwnd).as_bool() },
+                contains_focus,
+            ));
+        }
+        BOOL(1)
+    }
+    let mut state = Collect {
+        focus: focus_hwnd,
+        found: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(frame),
+            Some(collect),
+            LPARAM(&mut state as *mut Collect as isize),
+        );
+    }
+    state.found
+}
+
 /// Is `view` inside a visible `ShellTabWindowClass` tab window of
 /// `frame`? Walks the parent chain (frame → tab window → … →
 /// shell view); the active tab's window is visible, inactive
@@ -352,10 +504,110 @@ fn visible_tab_windows(frame: HWND) -> Vec<isize> {
     tabs
 }
 
+/// UI Automation root for the foreground frame, logging failure.
+fn uia_root(frame: HWND, lines: &mut Vec<String>) -> Option<(IUIAutomation, IUIAutomationElement)> {
+    unsafe {
+        let automation =
+            match CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_ALL) {
+                Ok(automation) => automation,
+                Err(_) => {
+                    lines.push("uia: CUIAutomation unavailable".to_string());
+                    return None;
+                }
+            };
+        match automation.ElementFromHandle(frame) {
+            Ok(root) => Some((automation, root)),
+            Err(_) => {
+                lines.push("uia: ElementFromHandle failed".to_string());
+                None
+            }
+        }
+    }
+}
+
+/// Descendants of `root` whose control type is one of `types`,
+/// via proper UIA property conditions (never an unfiltered
+/// descendant walk: the details pane's `UIProperty` elements
+/// flooded the old 64-element cap before the address bar was
+/// reached). Returns (elements up to `cap`, total matched).
+fn uia_find_by_control_types(
+    automation: &IUIAutomation,
+    root: &IUIAutomationElement,
+    types: &[i32],
+    cap: i32,
+) -> (Vec<IUIAutomationElement>, i32) {
+    unsafe {
+        let mut condition = None;
+        for &control_type in types {
+            let Ok(single) = automation
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(control_type))
+            else {
+                return (Vec::new(), 0);
+            };
+            condition = Some(match condition {
+                None => single,
+                Some(previous) => match automation.CreateOrCondition(&previous, &single) {
+                    Ok(combined) => combined,
+                    Err(_) => return (Vec::new(), 0),
+                },
+            });
+        }
+        let Some(condition) = condition else {
+            return (Vec::new(), 0);
+        };
+        let Ok(elements) = root.FindAll(TreeScope_Descendants, &condition) else {
+            return (Vec::new(), 0);
+        };
+        let total = elements.Length().unwrap_or(0).max(0);
+        let mut found = Vec::new();
+        for index in 0..total.min(cap) {
+            if let Ok(element) = elements.GetElement(index) {
+                found.push(element);
+            }
+        }
+        (found, total)
+    }
+}
+
+/// UIA TabItem descendants with selection state: the selected
+/// tab's name is an active-tab signal. Filtered by control type,
+/// so only real tab items are returned and logged.
+fn uia_tab_items(frame: HWND, lines: &mut Vec<String>) -> Vec<TabItemSignal> {
+    let Some((automation, root)) = uia_root(frame, lines) else {
+        return Vec::new();
+    };
+    let (elements, total) =
+        uia_find_by_control_types(&automation, &root, &[UIA_TabItemControlTypeId.0], 32);
+    lines.push(format!("uia tab items: total={total}"));
+    let mut items = Vec::new();
+    for (index, element) in elements.iter().enumerate() {
+        unsafe {
+            let name = element
+                .CurrentName()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let is_selected = element
+                .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                )
+                .and_then(|pattern| pattern.CurrentIsSelected())
+                .map(|selected| selected.as_bool())
+                .unwrap_or(false);
+            if index < 16 {
+                lines.push(format!(
+                    "uia tab_item[{index}]: name=\"{name}\" is_selected={is_selected}"
+                ));
+            }
+            items.push(TabItemSignal { name, is_selected });
+        }
+    }
+    items
+}
+
 /// UI Automation fallback: read Edit/ComboBox descendants of the
 /// foreground Explorer frame (the address bar is one; the search
-/// box is another), collect their value/name texts in
-/// address-like-first order, and let
+/// box and details-pane properties are others), keep only
+/// address-like or path-shaped texts, and let
 /// [`choose_uia_destination`] validate them against the COM
 /// candidates and the filesystem. Any failure returns `None`
 /// (needs-setup), never a guess. Only path-shaped texts are
@@ -365,7 +617,7 @@ fn uia_address_destination(
     candidate_paths: &[Option<String>],
     lines: &mut Vec<String>,
 ) -> Option<String> {
-    let texts = uia_edit_texts(frame, lines);
+    let texts = uia_address_texts(frame, lines);
     let destination =
         choose_uia_destination(&texts, candidate_paths, |path| Path::new(path).is_dir());
     lines.push(format!(
@@ -376,44 +628,26 @@ fn uia_address_destination(
     destination
 }
 
-fn uia_edit_texts(frame: HWND, lines: &mut Vec<String>) -> Vec<String> {
-    unsafe {
-        let Ok(automation) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_ALL)
-        else {
-            lines.push("uia fallback: CUIAutomation unavailable".to_string());
-            return Vec::new();
-        };
-        let Ok(root) = automation.ElementFromHandle(frame) else {
-            lines.push("uia fallback: ElementFromHandle failed".to_string());
-            return Vec::new();
-        };
-        let condition = (|| {
-            let edit = automation.CreatePropertyCondition(
-                UIA_ControlTypePropertyId,
-                &VARIANT::from(UIA_EditControlTypeId.0),
-            )?;
-            let combo = automation.CreatePropertyCondition(
-                UIA_ControlTypePropertyId,
-                &VARIANT::from(UIA_ComboBoxControlTypeId.0),
-            )?;
-            automation.CreateOrCondition(&edit, &combo)
-        })();
-        let Ok(condition) = condition else {
-            lines.push("uia fallback: condition creation failed".to_string());
-            return Vec::new();
-        };
-        let Ok(elements) = root.FindAll(TreeScope_Descendants, &condition) else {
-            lines.push("uia fallback: FindAll failed".to_string());
-            return Vec::new();
-        };
-        let count = elements.Length().unwrap_or(0).clamp(0, 64);
-        lines.push(format!("uia fallback: edit/combo elements={count}"));
-        // (address-like first, discovery order, texts)
-        let mut scored: Vec<(bool, usize, Vec<String>)> = Vec::new();
-        for index in 0..count {
-            let Ok(element) = elements.GetElement(index) else {
-                continue;
-            };
+fn uia_address_texts(frame: HWND, lines: &mut Vec<String>) -> Vec<String> {
+    let Some((automation, root)) = uia_root(frame, lines) else {
+        return Vec::new();
+    };
+    // Scan deep enough to get past the details pane, but keep
+    // only relevant elements: address-like (name/id/class says
+    // "address") or carrying a path-shaped value/name. The old
+    // implementation logged the first 64 UIProperty elements and
+    // never reached the address bar.
+    let (elements, total) = uia_find_by_control_types(
+        &automation,
+        &root,
+        &[UIA_EditControlTypeId.0, UIA_ComboBoxControlTypeId.0],
+        1024,
+    );
+    // (address-like first, discovery order, texts)
+    let mut scored: Vec<(bool, usize, Vec<String>)> = Vec::new();
+    let mut relevant_logged = 0usize;
+    for (index, element) in elements.iter().enumerate() {
+        unsafe {
             let name = element
                 .CurrentName()
                 .map(|s| s.to_string())
@@ -439,15 +673,21 @@ fn uia_edit_texts(frame: HWND, lines: &mut Vec<String>) -> Vec<String> {
                 .filter(|text| normalize_folder_path(text).is_some())
                 .map(|text| (*text).clone())
                 .collect();
-            lines.push(format!(
-                "uia element[{index}]: class={class_name} automation_id={automation_id} \
-                 address_like={address_like} path_text={}",
-                if path_texts.is_empty() {
-                    "<none>".to_string()
-                } else {
-                    path_texts.join(" | ")
-                }
-            ));
+            if !address_like && path_texts.is_empty() {
+                continue;
+            }
+            if relevant_logged < 16 {
+                lines.push(format!(
+                    "uia element[{index}]: class={class_name} automation_id={automation_id} \
+                     address_like={address_like} path_text={}",
+                    if path_texts.is_empty() {
+                        "<none>".to_string()
+                    } else {
+                        path_texts.join(" | ")
+                    }
+                ));
+                relevant_logged += 1;
+            }
             let mut texts = Vec::new();
             if !value.is_empty() {
                 texts.push(value);
@@ -455,11 +695,16 @@ fn uia_edit_texts(frame: HWND, lines: &mut Vec<String>) -> Vec<String> {
             if !name.is_empty() {
                 texts.push(name);
             }
-            scored.push((address_like, index as usize, texts));
+            scored.push((address_like, index, texts));
         }
-        scored.sort_by_key(|(address_like, index, _)| (!*address_like, *index));
-        scored.into_iter().flat_map(|(_, _, texts)| texts).collect()
     }
+    lines.push(format!(
+        "uia address scan: elements={total} scanned={} relevant={}",
+        elements.len(),
+        scored.len()
+    ));
+    scored.sort_by_key(|(address_like, index, _)| (!*address_like, *index));
+    scored.into_iter().flat_map(|(_, _, texts)| texts).collect()
 }
 
 pub(super) fn desktop_folder() -> Option<String> {

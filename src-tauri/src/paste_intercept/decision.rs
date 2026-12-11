@@ -199,6 +199,292 @@ pub fn choose_shell_window_with_reason(
     (None, "ambiguous: no sole active-tab signal")
 }
 
+/// One UIA TabItem descendant of the Explorer frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabItemSignal {
+    pub name: String,
+    pub is_selected: bool,
+}
+
+/// Name-based active-tab signals (v0.6.4).
+///
+/// On the user's Windows 11 build the shell view has no
+/// `IOleWindow`, so no view HWND ever exists and every
+/// visibility/focus signal built on it is dead; both
+/// `ShellTabWindowClass` windows also report visible. What does
+/// discriminate the active tab is its *name*: the frame title,
+/// the selected UIA tab item, and the title of the tab window
+/// containing keyboard focus all carry the active folder's
+/// display name (or full path, with that Explorer option on).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveTabSignals {
+    /// `GetWindowTextW` of the foreground Explorer frame.
+    pub frame_title: Option<String>,
+    /// UIA TabItem descendants with their selection state.
+    pub tab_items: Vec<TabItemSignal>,
+    /// Window text of the `ShellTabWindowClass` ancestor of the
+    /// keyboard-focus window.
+    pub focus_tab_title: Option<String>,
+}
+
+/// Outcome of [`choose_with_active_signals`]: the chosen candidate
+/// (if any), a reason, per-signal log lines, and how it resolved
+/// ("signal" when a name signal voted, "com" for the boolean
+/// shell-view signals / sole candidate).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSelection {
+    pub chosen: Option<usize>,
+    pub reason: String,
+    pub signal_lines: Vec<String>,
+    pub method: &'static str,
+}
+
+/// Last path component of a folder path (`D:\Software` →
+/// `Software`), or `None` for roots / non-paths.
+pub fn folder_basename(path: &str) -> Option<String> {
+    let path = trim_trailing_separators(&path.replace('/', "\\"));
+    if path.len() <= 3 {
+        return None; // drive root or shorter: no display basename
+    }
+    let base = path.rsplit('\\').next()?.trim();
+    (!base.is_empty() && !base.contains(':')).then(|| base.to_string())
+}
+
+/// Clean a title/tab-name signal: trim, and strip Explorer's
+/// window-title suffix when present.
+fn clean_signal_text(text: &str) -> String {
+    let text = text.trim();
+    let lower = text.to_lowercase();
+    for suffix in [" - file explorer", " - windows explorer"] {
+        if lower.ends_with(suffix) {
+            return text[..text.len() - suffix.len()].trim().to_string();
+        }
+    }
+    text.to_string()
+}
+
+/// Match one name signal against the matching candidates. A
+/// signal chooses only on a UNIQUE candidate match: full-path
+/// text matches by path, display-name text by basename. A
+/// basename shared by candidates in different parents (collision)
+/// abstains, as does no match. Returns the vote (if any) plus a
+/// log line naming the outcome.
+fn match_name_signal(
+    label: &str,
+    text: Option<&str>,
+    candidates: &[ShellWindowCandidate],
+    matching: &[usize],
+) -> (Option<usize>, String) {
+    let Some(text) = text.map(clean_signal_text).filter(|text| !text.is_empty()) else {
+        return (None, format!("signal {label}: abstains (no text)"));
+    };
+    // Distinct candidate paths among `hits`: duplicates of the
+    // same folder are one destination, not a collision.
+    let distinct_paths = |hits: &[usize]| -> usize {
+        let mut seen: Vec<&str> = Vec::new();
+        for &index in hits {
+            if let Some(path) = candidates[index].path.as_deref() {
+                if !seen.iter().any(|seen| paths_equal(seen, path)) {
+                    seen.push(path);
+                }
+            }
+        }
+        seen.len()
+    };
+    if let Some(path) = normalize_folder_path(&text) {
+        let hits: Vec<usize> = matching
+            .iter()
+            .copied()
+            .filter(|&index| {
+                candidates[index]
+                    .path
+                    .as_deref()
+                    .is_some_and(|candidate| paths_equal(candidate, &path))
+            })
+            .collect();
+        return match (hits.first(), distinct_paths(&hits)) {
+            (Some(&index), 1) => (
+                Some(index),
+                format!("signal {label}: \"{text}\" -> candidate[{index}] (full-path match)"),
+            ),
+            (Some(_), _) => (
+                None,
+                format!("signal {label}: \"{text}\" abstains (matches several candidate paths)"),
+            ),
+            (None, _) => (
+                None,
+                format!("signal {label}: \"{text}\" abstains (no candidate matches full path)"),
+            ),
+        };
+    }
+    let hits: Vec<usize> = matching
+        .iter()
+        .copied()
+        .filter(|&index| {
+            candidates[index]
+                .path
+                .as_deref()
+                .and_then(folder_basename)
+                .is_some_and(|base| base.to_lowercase() == text.to_lowercase())
+        })
+        .collect();
+    match (hits.first(), distinct_paths(&hits)) {
+        (Some(&index), 1) => (
+            Some(index),
+            format!("signal {label}: \"{text}\" -> candidate[{index}] (basename match)"),
+        ),
+        (Some(_), _) => (
+            None,
+            format!(
+                "signal {label}: \"{text}\" abstains (basename collision among candidates {hits:?})"
+            ),
+        ),
+        (None, _) => (
+            None,
+            format!("signal {label}: \"{text}\" abstains (no candidate basename matches)"),
+        ),
+    }
+}
+
+/// Choose the active tab from name signals plus the boolean
+/// shell-view signals. Every discriminating signal votes; a
+/// candidate is chosen only when all votes agree on it.
+/// Conflicting votes, or no votes at all, resolve to `None`
+/// (UIA address fallback / needs-setup) — never a guess.
+pub fn choose_with_active_signals(
+    candidates: &[ShellWindowCandidate],
+    signals: &ActiveTabSignals,
+) -> ActiveSelection {
+    let matching: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| candidate.hwnd_matches && candidate.path.is_some())
+        .map(|(index, _)| index)
+        .collect();
+    if matching.is_empty() {
+        return ActiveSelection {
+            chosen: None,
+            reason: "no matching candidate with a path".to_string(),
+            signal_lines: Vec::new(),
+            method: "com",
+        };
+    }
+    if matching.len() == 1 {
+        return ActiveSelection {
+            chosen: Some(matching[0]),
+            reason: "sole matching candidate".to_string(),
+            signal_lines: Vec::new(),
+            method: "com",
+        };
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut votes: Vec<(&str, usize)> = Vec::new();
+    let mut name_voted = false;
+
+    let (vote, line) = match_name_signal(
+        "frame_title",
+        signals.frame_title.as_deref(),
+        candidates,
+        &matching,
+    );
+    lines.push(line);
+    if let Some(index) = vote {
+        votes.push(("frame_title", index));
+        name_voted = true;
+    }
+
+    // Selected-tab signal: exactly one selected TabItem, matched
+    // by name. Zero or several selected abstains.
+    let selected: Vec<&TabItemSignal> = signals
+        .tab_items
+        .iter()
+        .filter(|item| item.is_selected)
+        .collect();
+    match selected.as_slice() {
+        [item] => {
+            let (vote, line) =
+                match_name_signal("selected_tab", Some(&item.name), candidates, &matching);
+            lines.push(line);
+            if let Some(index) = vote {
+                votes.push(("selected_tab", index));
+                name_voted = true;
+            }
+        }
+        [] => lines.push("signal selected_tab: abstains (no selected tab item)".to_string()),
+        many => lines.push(format!(
+            "signal selected_tab: abstains ({} selected tab items)",
+            many.len()
+        )),
+    }
+
+    let (vote, line) = match_name_signal(
+        "focus_tab_title",
+        signals.focus_tab_title.as_deref(),
+        candidates,
+        &matching,
+    );
+    lines.push(line);
+    if let Some(index) = vote {
+        votes.push(("focus_tab_title", index));
+        name_voted = true;
+    }
+
+    // Boolean shell-view signals (corroboration; dead on builds
+    // where the view has no IOleWindow, alive elsewhere). A
+    // signal votes only when exactly one candidate carries it.
+    type BooleanSignal = (&'static str, fn(&ShellWindowCandidate) -> bool);
+    let boolean_signals: [BooleanSignal; 4] = [
+        ("focus_within", |candidate| candidate.focus_within),
+        ("view_visible", |candidate| candidate.view_visible),
+        ("tab_visible", |candidate| candidate.tab_visible),
+        ("browser_visible", |candidate| candidate.browser_visible),
+    ];
+    for (label, signal) in boolean_signals {
+        let hits: Vec<usize> = matching
+            .iter()
+            .copied()
+            .filter(|&index| signal(&candidates[index]))
+            .collect();
+        if hits.len() == 1 {
+            lines.push(format!("signal {label}: -> candidate[{}] (sole)", hits[0]));
+            votes.push((label, hits[0]));
+        }
+    }
+
+    let mut distinct: Vec<usize> = Vec::new();
+    for &(_, index) in &votes {
+        if !distinct.contains(&index) {
+            distinct.push(index);
+        }
+    }
+    let vote_summary = votes
+        .iter()
+        .map(|(label, index)| format!("{label}->candidate[{index}]"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match distinct.as_slice() {
+        [index] => ActiveSelection {
+            chosen: Some(*index),
+            reason: format!("active-tab signals agree: {vote_summary}"),
+            signal_lines: lines,
+            method: if name_voted { "signal" } else { "com" },
+        },
+        [] => ActiveSelection {
+            chosen: None,
+            reason: "ambiguous: no sole active-tab signal".to_string(),
+            signal_lines: lines,
+            method: "com",
+        },
+        _ => ActiveSelection {
+            chosen: None,
+            reason: format!("ambiguous: conflicting active-tab signals ({vote_summary})"),
+            signal_lines: lines,
+            method: "com",
+        },
+    }
+}
+
 /// Normalize text that might be a folder path from the Explorer
 /// address bar (UIA value/name) into a Windows path, or `None`
 /// when it is not path-shaped (special-folder display names like
@@ -747,6 +1033,168 @@ mod tests {
         assert_eq!(file_url_to_path("https://example.com/"), None);
         assert_eq!(file_url_to_path("file://host/share"), None);
         assert_eq!(file_url_to_path(""), None);
+    }
+
+    fn user_candidates() -> Vec<ShellWindowCandidate> {
+        // Exact v0.6.3 log state: no view HWND, both browsers
+        // visible, distinct candidate paths.
+        vec![
+            candidate(false, true, "C:\\Users\\anggi\\Downloads\\Compressed"),
+            candidate(false, true, "D:\\Software"),
+        ]
+    }
+
+    #[test]
+    fn frame_title_basename_chooses_active_tab() {
+        let signals = ActiveTabSignals {
+            frame_title: Some("Software".to_string()),
+            ..Default::default()
+        };
+        let outcome = choose_with_active_signals(&user_candidates(), &signals);
+        assert_eq!(outcome.chosen, Some(1));
+        assert_eq!(outcome.method, "signal");
+        assert!(outcome.reason.contains("frame_title->candidate[1]"));
+    }
+
+    #[test]
+    fn frame_title_full_path_chooses_active_tab() {
+        // Explorer option "display full path in title bar".
+        let signals = ActiveTabSignals {
+            frame_title: Some("d:\\software\\".to_string()),
+            ..Default::default()
+        };
+        let outcome = choose_with_active_signals(&user_candidates(), &signals);
+        assert_eq!(outcome.chosen, Some(1));
+        assert!(outcome
+            .signal_lines
+            .iter()
+            .any(|line| line.contains("full-path match")));
+    }
+
+    #[test]
+    fn selected_tab_item_chooses_active_tab() {
+        let signals = ActiveTabSignals {
+            tab_items: vec![
+                TabItemSignal {
+                    name: "Compressed".to_string(),
+                    is_selected: false,
+                },
+                TabItemSignal {
+                    name: "Software".to_string(),
+                    is_selected: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let outcome = choose_with_active_signals(&user_candidates(), &signals);
+        assert_eq!(outcome.chosen, Some(1));
+    }
+
+    #[test]
+    fn focus_tab_title_chooses_active_tab() {
+        let signals = ActiveTabSignals {
+            focus_tab_title: Some("Compressed".to_string()),
+            ..Default::default()
+        };
+        let outcome = choose_with_active_signals(&user_candidates(), &signals);
+        assert_eq!(outcome.chosen, Some(0));
+    }
+
+    #[test]
+    fn basename_collision_abstains() {
+        // Same folder name in different parents: a display-name
+        // signal cannot discriminate and must not guess.
+        let candidates = vec![
+            candidate(false, true, "C:\\Users\\anggi\\Software"),
+            candidate(false, true, "D:\\Software"),
+        ];
+        let signals = ActiveTabSignals {
+            frame_title: Some("Software".to_string()),
+            ..Default::default()
+        };
+        let outcome = choose_with_active_signals(&candidates, &signals);
+        assert_eq!(outcome.chosen, None);
+        assert!(outcome
+            .signal_lines
+            .iter()
+            .any(|line| line.contains("basename collision")));
+        // A full-path title still discriminates the same pair.
+        let signals = ActiveTabSignals {
+            frame_title: Some("D:\\Software".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            choose_with_active_signals(&candidates, &signals).chosen,
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn conflicting_signals_are_ambiguous() {
+        let signals = ActiveTabSignals {
+            frame_title: Some("Software".to_string()),
+            focus_tab_title: Some("Compressed".to_string()),
+            ..Default::default()
+        };
+        let outcome = choose_with_active_signals(&user_candidates(), &signals);
+        assert_eq!(outcome.chosen, None);
+        assert!(outcome.reason.contains("conflicting"), "{}", outcome.reason);
+    }
+
+    #[test]
+    fn agreeing_signals_choose() {
+        let signals = ActiveTabSignals {
+            frame_title: Some("Software - File Explorer".to_string()),
+            tab_items: vec![TabItemSignal {
+                name: "Software".to_string(),
+                is_selected: true,
+            }],
+            focus_tab_title: Some("Software".to_string()),
+        };
+        let outcome = choose_with_active_signals(&user_candidates(), &signals);
+        assert_eq!(outcome.chosen, Some(1));
+        assert_eq!(outcome.method, "signal");
+    }
+
+    #[test]
+    fn no_name_signal_stays_ambiguous() {
+        // v0.6.3 log state with no usable name signals: still
+        // ambiguous (UIA address fallback / needs-setup decides).
+        let outcome = choose_with_active_signals(&user_candidates(), &ActiveTabSignals::default());
+        assert_eq!(outcome.chosen, None);
+        assert!(outcome.reason.contains("ambiguous"));
+        // Multiple selected tab items abstain rather than vote.
+        let signals = ActiveTabSignals {
+            tab_items: vec![
+                TabItemSignal {
+                    name: "Compressed".to_string(),
+                    is_selected: true,
+                },
+                TabItemSignal {
+                    name: "Software".to_string(),
+                    is_selected: true,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            choose_with_active_signals(&user_candidates(), &signals).chosen,
+            None
+        );
+    }
+
+    #[test]
+    fn folder_basename_shapes() {
+        assert_eq!(
+            folder_basename("D:\\Software"),
+            Some("Software".to_string())
+        );
+        assert_eq!(
+            folder_basename("C:\\Users\\anggi\\Downloads\\Compressed\\"),
+            Some("Compressed".to_string())
+        );
+        assert_eq!(folder_basename("D:\\"), None);
+        assert_eq!(folder_basename("D:"), None);
     }
 
     #[test]
