@@ -354,9 +354,10 @@ export default function SettingsView({
             <div className="settings-text">
               <div className="settings-label">Start MangCopy with Windows</div>
               <div className="settings-desc">
-                Launch MangCopy at sign-in so Ctrl+V interception and the tray icon are
-                available without opening the app first. Registered for your user
-                account only. Windows only.
+                Launch MangCopy silently in the tray at sign-in — no window opens — so
+                Ctrl+V interception and the tray icon are available without opening
+                the app first. Click the tray icon to open it. Registered for your
+                user account only. Windows only.
               </div>
             </div>
             <Switch

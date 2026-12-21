@@ -70,7 +70,11 @@ pub fn run() {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     let initial_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // Sign-in launch (Run key `--autostart`, no job attached) starts
+    // silently in the tray; every other launch opens the window.
+    let silent_autostart = launch::has_autostart_flag(initial_args.iter().cloned());
     let initial_launch = launch::launch_from_argv(initial_args, &initial_cwd);
+    let silent_autostart = silent_autostart && initial_launch.is_empty();
     let mut state = AppState::default();
     if !initial_launch.is_empty() {
         if let Ok(queue) = state.pending_launches.get_mut() {
@@ -81,8 +85,13 @@ pub fn run() {
     tauri::Builder::default()
         // Single-instance must be registered first.
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            intercept_glue::focus_main_window(app);
+            let autostart = launch::has_autostart_flag(args.iter().cloned());
             let job = launch::launch_from_argv(args, Path::new(&cwd));
+            if autostart && job.is_empty() {
+                // Sign-in launch while already resident: stay silent.
+                return;
+            }
+            intercept_glue::focus_main_window(app);
             intercept_glue::queue_launch(app, job);
         }))
         .plugin(tauri_plugin_dialog::init())
@@ -90,13 +99,26 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(state)
-        .setup(|app| {
+        .setup(move |app| {
             notify::set_process_app_user_model_id();
             init_storage(app.handle());
             let settings = job_runner::current_settings(app.handle());
-            let tray_visible = settings.close_to_tray || settings.intercept_ctrl_v;
-            if let Err(error) = tray::create_tray(app.handle(), tray_visible) {
-                eprintln!("MangCopy: could not create the tray icon: {error}");
+            // A silent sign-in start must always have a visible tray
+            // icon, or the resident app would be unreachable.
+            let tray_visible =
+                settings.close_to_tray || settings.intercept_ctrl_v || silent_autostart;
+            let tray_ok = match tray::create_tray(app.handle(), tray_visible) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!("MangCopy: could not create the tray icon: {error}");
+                    false
+                }
+            };
+            // The window is created hidden (tauri.conf.json) so a
+            // silent autostart never flashes it. Show it for manual
+            // launches, and also when silent but trayless.
+            if !silent_autostart || !tray_ok {
+                intercept_glue::focus_main_window(app.handle());
             }
             if settings.start_with_windows {
                 // Refresh the Run entry so it follows the exe if the

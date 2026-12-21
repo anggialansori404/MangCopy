@@ -4,7 +4,10 @@
 //!
 //! ```text
 //! HKCU\Software\Microsoft\Windows\CurrentVersion\Run
-//!     MangCopy = "<install dir>\MangCopy.exe"
+//!     MangCopy = "<install dir>\MangCopy.exe" --autostart
+//!
+//! The `--autostart` marker makes the sign-in launch silent: tray
+//! icon only, no window. Manual launches open the window as usual.
 //! ```
 //!
 //! Per-user, so no administrator rights are needed. Toggling off
@@ -24,7 +27,7 @@ pub fn set_start_with_windows(enabled: bool) -> Result<(), String> {
         let (key, _) = hkcu
             .create_subkey(RUN_KEY)
             .map_err(|e| format!("could not open HKCU\\{RUN_KEY}: {e}"))?;
-        key.set_value("MangCopy", &format!("\"{}\"", exe.display()))
+        key.set_value("MangCopy", &format!("\"{}\" --autostart", exe.display()))
             .map_err(|e| format!("could not write autostart entry: {e}"))?;
     } else {
         match hkcu.open_subkey(RUN_KEY) {

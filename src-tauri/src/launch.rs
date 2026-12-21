@@ -4,7 +4,11 @@
 //!
 //! ```text
 //! MangCopy [--copy | --move] [--paste] [--to <destination-dir>]
-//!          [--] [file-or-folder ...]
+//!          [--autostart] [--] [file-or-folder ...]
+//!
+//! `--autostart` marks the sign-in launch from the Run key: with no
+//! job attached the app starts silently in the tray instead of
+//! opening its window.
 //! ```
 //!
 //! `--to=<destination-dir>` is also accepted. Relative source and
@@ -91,6 +95,8 @@ where
             // Ctrl+C vs Ctrl+X from the clipboard drop effect,
             // unless --copy/--move was given explicitly.
             "--paste" => job.paste = true,
+            // Sign-in launch marker; carries no job by itself.
+            "--autostart" => {}
             "--to" => match iter.next() {
                 Some(destination) if !destination.starts_with("--") => {
                     job.destination_dir = Some(resolve(&destination, cwd));
@@ -105,6 +111,8 @@ where
                         "--copy" => job.operation = Some("copy".to_string()),
                         "--move" => job.operation = Some("move".to_string()),
                         "--paste" => job.paste = true,
+                        // Sign-in launch marker; carries no job by itself.
+                        "--autostart" => {}
                         _ => {}
                     }
                 }
@@ -126,6 +134,24 @@ where
     }
 
     job
+}
+
+/// True when argv carries the sign-in `--autostart` marker (before
+/// any `--` separator, after which it would be a file name).
+pub fn has_autostart_flag<I>(args: I) -> bool
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iter = args.into_iter();
+    let _ = iter.next(); // argv[0]
+    for arg in iter {
+        match arg.as_str() {
+            "--" => return false,
+            "--autostart" => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Resolve a `--paste` request by prepending clipboard files to any
@@ -232,6 +258,20 @@ mod tests {
         let error = job.error.expect("error should be recorded");
         assert!(error.contains("unknown option: --bogus"), "{error}");
         assert!(error.contains("--to requires"), "{error}");
+    }
+
+    #[test]
+    fn autostart_flag_is_known_and_carries_no_job() {
+        let job = parse_args(argv(&["MangCopy.exe", "--autostart"]), Path::new("/work"));
+        assert!(job.is_empty());
+        assert!(has_autostart_flag(argv(&["MangCopy.exe", "--autostart"])));
+        assert!(!has_autostart_flag(argv(&["MangCopy.exe"])));
+        // After `--` it is a file name, not the marker.
+        assert!(!has_autostart_flag(argv(&[
+            "MangCopy.exe",
+            "--",
+            "--autostart"
+        ])));
     }
 
     #[test]
