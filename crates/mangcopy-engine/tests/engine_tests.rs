@@ -1034,3 +1034,210 @@ fn verify_override_applies_to_remaining_files() {
     assert_eq!(report.outcomes[0].verified, Some(true));
     assert!(report.outcomes[0].source_hash.is_some());
 }
+
+// --- Scan-while-copy gate (fake scanner; JagaPC contract verdicts) ---
+
+use mangcopy_engine::{
+    CautionPolicy, PreCopyScanner, ScanCautionFile, ScanFinding, ScanOutcome, ScanVerdict,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+struct FakeScanner {
+    verdicts: HashMap<String, (ScanVerdict, &'static str)>,
+    unavailable: bool,
+}
+
+impl FakeScanner {
+    fn finding(reason: &'static str) -> Vec<ScanFinding> {
+        vec![ScanFinding {
+            rule_id: "fake".to_string(),
+            reason_code: reason.to_string(),
+            detector: "jagapc".to_string(),
+            sha256: None,
+        }]
+    }
+}
+
+impl PreCopyScanner for FakeScanner {
+    fn scan(
+        &self,
+        source: &Path,
+        _control: &JobControl,
+        _skip_generation: u64,
+    ) -> Option<ScanOutcome> {
+        if self.unavailable {
+            return None;
+        }
+        let name = source.file_name()?.to_string_lossy().into_owned();
+        let (verdict, reason) = self
+            .verdicts
+            .get(&name)
+            .copied()
+            .unwrap_or((ScanVerdict::Safe, ""));
+        Some(ScanOutcome {
+            verdict,
+            findings: if verdict == ScanVerdict::Safe {
+                Vec::new()
+            } else {
+                Self::finding(reason)
+            },
+        })
+    }
+
+    fn caution_files(&self, _control: &JobControl) -> Vec<ScanCautionFile> {
+        // The real client lists every caution file in the job; the
+        // fake knows its whole verdict map.
+        self.verdicts
+            .iter()
+            .filter(|(_, (v, _))| *v == ScanVerdict::Caution)
+            .map(|(name, (_, reason))| ScanCautionFile {
+                source: PathBuf::from(name),
+                findings: Self::finding(reason),
+            })
+            .collect()
+    }
+
+    fn unavailable(&self) -> bool {
+        self.unavailable
+    }
+}
+
+fn scan_fixture() -> (TempDir, PathBuf, PathBuf) {
+    let dir = tempdir();
+    let src = dir.path().join("flashdisk");
+    let dst = dir.path().join("dest");
+    write_file(&src.join("notes.txt"), b"clean");
+    write_file(&src.join("invoice.pdf.exe"), b"MZ fake");
+    write_file(&src.join("mystery-setup.exe"), b"MZ unknown");
+    write_file(&src.join("Dokumen.lnk"), b"shortcut");
+    write_file(&src.join("Dokumen").join("real.txt"), b"real doc");
+    fs::create_dir_all(&dst).unwrap();
+    (dir, src, dst)
+}
+
+fn fixture_scanner() -> Arc<FakeScanner> {
+    Arc::new(FakeScanner {
+        verdicts: HashMap::from([
+            (
+                "invoice.pdf.exe".to_string(),
+                (ScanVerdict::Danger, "reason.doubleExtension"),
+            ),
+            (
+                "Dokumen.lnk".to_string(),
+                (ScanVerdict::Danger, "reason.shortcutWorm"),
+            ),
+            (
+                "mystery-setup.exe".to_string(),
+                (ScanVerdict::Caution, "reason.unknownExecutable"),
+            ),
+        ]),
+        unavailable: false,
+    })
+}
+
+#[test]
+fn scan_blocks_danger_before_it_lands_and_keeps_source() {
+    let (_dir, src, dst) = scan_fixture();
+    let mut job = spec(vec![src.clone()], &dst);
+    job.operation = Operation::Move;
+    job.scanner = Some(fixture_scanner());
+    job.caution_policy = CautionPolicy::Skip;
+    let report = run_job_blocking(job).unwrap();
+
+    let landed = dst.join("flashdisk");
+    assert!(landed.join("notes.txt").exists());
+    assert!(landed.join("Dokumen").join("real.txt").exists());
+    // Danger never appears at the destination, not even via move.
+    assert!(!landed.join("invoice.pdf.exe").exists());
+    assert!(!landed.join("Dokumen.lnk").exists());
+    assert!(!landed.join("mystery-setup.exe").exists());
+    // Sources of refused files are untouched (no delete/quarantine).
+    assert!(src.join("invoice.pdf.exe").exists());
+    assert!(src.join("Dokumen.lnk").exists());
+    assert!(src.join("mystery-setup.exe").exists());
+
+    let blocked: Vec<_> = report
+        .outcomes
+        .iter()
+        .filter(|o| {
+            o.scan
+                .as_ref()
+                .map(|s| s.verdict == ScanVerdict::Danger)
+                .unwrap_or(false)
+        })
+        .collect();
+    assert_eq!(blocked.len(), 2);
+    assert!(blocked.iter().all(|o| o.status == FileStatus::Skipped));
+    assert!(!report.scan_unavailable);
+}
+
+#[test]
+fn scan_caution_ask_once_for_whole_batch() {
+    let (_dir, src, dst) = scan_fixture();
+    let mut job = spec(vec![src], &dst);
+    job.scanner = Some(fixture_scanner());
+    job.caution_policy = CautionPolicy::Ask;
+    let running = start_job(job);
+    let control = running.control.clone();
+    let mut asks = 0;
+    let mut blocked_events = 0;
+    for event in &running.events {
+        match event {
+            Event::ScanCaution { files } => {
+                asks += 1;
+                assert_eq!(files.len(), 1);
+                control.resolve_scan_caution(true);
+            }
+            Event::ScanBlocked { .. } => blocked_events += 1,
+            Event::JobFinished { .. } => break,
+            _ => {}
+        }
+    }
+    let report = running.join().unwrap();
+    assert_eq!(asks, 1);
+    assert_eq!(blocked_events, 2);
+    assert!(dst.join("flashdisk").join("mystery-setup.exe").exists());
+    let caution = report
+        .outcomes
+        .iter()
+        .find(|o| o.source.ends_with("mystery-setup.exe"))
+        .unwrap();
+    assert_eq!(caution.status, FileStatus::Copied);
+    assert_eq!(
+        caution.scan.as_ref().map(|s| s.verdict),
+        Some(ScanVerdict::Caution)
+    );
+}
+
+#[test]
+fn scan_caution_ask_skip_and_unavailable_fallback() {
+    // Ask -> skip.
+    let (_dir, src, dst) = scan_fixture();
+    let mut job = spec(vec![src], &dst);
+    job.scanner = Some(fixture_scanner());
+    let running = start_job(job);
+    let control = running.control.clone();
+    for event in &running.events {
+        match event {
+            Event::ScanCaution { .. } => control.resolve_scan_caution(false),
+            Event::JobFinished { .. } => break,
+            _ => {}
+        }
+    }
+    running.join().unwrap();
+    assert!(!dst.join("flashdisk").join("mystery-setup.exe").exists());
+    assert!(dst.join("flashdisk").join("notes.txt").exists());
+
+    // Scanner unavailable: copy proceeds normally, report says so.
+    let (_dir, src, dst) = scan_fixture();
+    let mut job = spec(vec![src], &dst);
+    job.scanner = Some(Arc::new(FakeScanner {
+        verdicts: HashMap::new(),
+        unavailable: true,
+    }));
+    let report = run_job_blocking(job).unwrap();
+    assert!(report.scan_unavailable);
+    assert!(dst.join("flashdisk").join("invoice.pdf.exe").exists());
+    assert_eq!(report.count(FileStatus::Skipped), 0);
+}

@@ -266,6 +266,22 @@ pub(crate) fn cancel_on_finish_cmd(state: State<'_, AppState>) {
         .store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Answer the once-per-session scan-caution ask: copy or skip every
+/// file JagaPC does not recognize. Remembered for this session only.
+#[tauri::command]
+pub(crate) fn resolve_scan_caution_cmd(state: State<'_, AppState>, copy: bool) {
+    if let Ok(mut session) = state.scan_caution_session.lock() {
+        *session = Some(copy);
+    }
+    with_control(&state, |c| c.resolve_scan_caution(copy));
+}
+
+/// Whether JagaPC is installed, for the Settings scan section.
+#[tauri::command]
+pub(crate) fn jagapc_status_cmd() -> crate::jagapc::JagaPcStatus {
+    crate::jagapc::status()
+}
+
 #[tauri::command]
 pub(crate) fn resolve_conflict(state: State<'_, AppState>, decision: String, apply_to_all: bool) {
     let decision = match decision.as_str() {

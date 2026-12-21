@@ -30,8 +30,9 @@ use std::time::Instant;
 use crate::hash::{hash_file_controlled, HashOutcome};
 use crate::paths::{fs_path, same_file};
 use crate::{
-    ConflictPolicy, ConflictWait, Event, FileOutcome, FileStatus, JobControl, JobReport, JobSpec,
-    Operation, VerifyMode, WaitOutcome, SMALL_FILE_THRESHOLD,
+    CautionPolicy, ConflictPolicy, ConflictWait, Event, FileOutcome, FileStatus, JobControl,
+    JobReport, JobSpec, Operation, ScanCautionFile, ScanCautionWait, ScanOutcome, ScanVerdict,
+    VerifyMode, WaitOutcome, SMALL_FILE_THRESHOLD,
 };
 
 use super::plan::{Plan, WorkItem};
@@ -68,6 +69,10 @@ pub(super) struct Shared {
     effective_policy: Mutex<ConflictPolicy>,
     /// Serializes Ask dialogs: one at a time across all workers.
     conflict_lock: Mutex<()>,
+    /// Serializes the once-per-job scan-caution ask.
+    caution_lock: Mutex<()>,
+    /// The job's caution decision once known: copy (`true`) / skip.
+    caution_decision: Mutex<Option<bool>>,
     /// Destination paths claimed by in-flight files, so parallel
     /// Rename resolution can never hand out the same name twice.
     claimed_destinations: Mutex<HashSet<PathBuf>>,
@@ -152,6 +157,8 @@ impl Runner {
         let shared = Shared {
             effective_policy: Mutex::new(self.effective_policy),
             conflict_lock: Mutex::new(()),
+            caution_lock: Mutex::new(()),
+            caution_decision: Mutex::new(None),
             claimed_destinations: Mutex::new(HashSet::new()),
             control: self.control.clone(),
             tx: self.tx.clone(),
@@ -199,6 +206,7 @@ impl Runner {
                             source_hash: None,
                             destination_hash: None,
                             error: Some(error),
+                            scan: None,
                         });
                     }
                 }
@@ -216,6 +224,7 @@ impl Runner {
                         source_hash: None,
                         destination_hash: None,
                         error: Some(error),
+                        scan: None,
                     });
                 }
                 WorkItem::Skipped { source, reason } => {
@@ -232,6 +241,7 @@ impl Runner {
                         source_hash: None,
                         destination_hash: None,
                         error: Some(reason),
+                        scan: None,
                     });
                 }
                 WorkItem::File {
@@ -268,6 +278,12 @@ impl Runner {
             bytes_done: shared.bytes_done.load(Ordering::Relaxed),
             cancelled: shared.cancelled.load(Ordering::Relaxed),
             elapsed: started.elapsed(),
+            scan_unavailable: shared
+                .spec
+                .scanner
+                .as_ref()
+                .map(|scanner| scanner.unavailable())
+                .unwrap_or(false),
         };
         let _ = shared.tx.send(Event::JobFinished {
             report: report.clone(),
@@ -291,6 +307,7 @@ fn cancelled_item_outcome(shared: &Shared, item: WorkItem) -> Option<FileOutcome
             source_hash: None,
             destination_hash: None,
             error: Some("cancelled".to_string()),
+            scan: None,
         }),
         WorkItem::Failed { source, error } => {
             let _ = shared.tx.send(Event::FileFailed {
@@ -306,6 +323,7 @@ fn cancelled_item_outcome(shared: &Shared, item: WorkItem) -> Option<FileOutcome
                 source_hash: None,
                 destination_hash: None,
                 error: Some(error),
+                scan: None,
             })
         }
         WorkItem::Skipped { source, reason } => Some(FileOutcome {
@@ -317,6 +335,7 @@ fn cancelled_item_outcome(shared: &Shared, item: WorkItem) -> Option<FileOutcome
             source_hash: None,
             destination_hash: None,
             error: Some(reason),
+            scan: None,
         }),
         // CreateDir has no outcome in the report (dirs are not files).
         WorkItem::CreateDir(_) => None,
@@ -405,6 +424,7 @@ fn run_batch_item(shared: &Shared, item: BatchItem, buffer: &mut [u8]) -> FileOu
             source_hash: None,
             destination_hash: None,
             error: Some("cancelled".to_string()),
+            scan: None,
         };
     }
     // No pause wait before process_file: conflict resolution must be
@@ -439,6 +459,7 @@ fn skipped_outcome(
         source_hash: None,
         destination_hash: None,
         error: Some(reason.to_string()),
+        scan: None,
     }
 }
 
@@ -463,6 +484,7 @@ fn failed_outcome(
         source_hash: None,
         destination_hash: None,
         error: Some(error),
+        scan: None,
     }
 }
 
@@ -476,6 +498,7 @@ fn cancelled_outcome(source: PathBuf, destination: PathBuf, bytes: u64, note: &s
         source_hash: None,
         destination_hash: None,
         error: Some(note.to_string()),
+        scan: None,
     }
 }
 
@@ -524,6 +547,182 @@ fn process_file(
     buffer: &mut [u8],
 ) -> FileOutcome {
     let skip_gen = shared.control.skip_generation();
+    // Scan-while-copy gate: verdict first, before FileStarted, before
+    // conflict handling, before any destination byte exists. A danger
+    // file therefore never appears at the destination, not even via
+    // the move-rename fast path, and its source is never touched.
+    let caution = match scan_gate(shared, &source, &destination, size, skip_gen) {
+        Ok(caution) => caution,
+        Err(outcome) => return *outcome,
+    };
+    let mut outcome = process_file_inner(shared, source, destination, size, buffer, skip_gen);
+    if outcome.scan.is_none() {
+        outcome.scan = caution;
+    }
+    outcome
+}
+
+/// `Ok(Some(scan))` = caution file approved to copy (scan kept on the
+/// outcome); `Ok(None)` = safe / unscanned; `Err(outcome)` = refused.
+fn scan_gate(
+    shared: &Shared,
+    source: &Path,
+    destination: &Path,
+    size: u64,
+    skip_gen: u64,
+) -> Result<Option<ScanOutcome>, Box<FileOutcome>> {
+    let Some(scanner) = &shared.spec.scanner else {
+        return Ok(None);
+    };
+    let Some(scan) = scanner.scan(source, &shared.control, skip_gen) else {
+        // No verdict (scanner unavailable / per-file error): copy
+        // normally, but honour a cancel/skip that landed while waiting.
+        if shared.is_cancelled() {
+            return Err(Box::new(cancelled_outcome(
+                source.to_path_buf(),
+                destination.to_path_buf(),
+                0,
+                "cancelled",
+            )));
+        }
+        if shared.control.is_skip_requested(source, skip_gen) {
+            return Err(Box::new(skipped_outcome(
+                shared,
+                source.to_path_buf(),
+                destination.to_path_buf(),
+                size,
+                "skipped by user",
+            )));
+        }
+        return Ok(None);
+    };
+    match scan.verdict {
+        ScanVerdict::Safe => Ok(None),
+        ScanVerdict::Danger => {
+            let _ = shared.tx.send(Event::ScanBlocked {
+                source: source.to_path_buf(),
+                findings: scan.findings.clone(),
+            });
+            let mut outcome = skipped_outcome(
+                shared,
+                source.to_path_buf(),
+                destination.to_path_buf(),
+                size,
+                "blocked by JagaPC",
+            );
+            outcome.scan = Some(scan);
+            Err(Box::new(outcome))
+        }
+        ScanVerdict::Caution => {
+            let copy = match shared.spec.caution_policy {
+                CautionPolicy::Copy => true,
+                CautionPolicy::Skip => false,
+                CautionPolicy::Ask => match ask_scan_caution(shared, source, &scan, skip_gen) {
+                    ScanCautionWait::Copy => true,
+                    ScanCautionWait::Skip => false,
+                    ScanCautionWait::Cancelled => {
+                        return Err(Box::new(cancelled_outcome(
+                            source.to_path_buf(),
+                            destination.to_path_buf(),
+                            0,
+                            "cancelled while waiting for scan decision",
+                        )));
+                    }
+                    ScanCautionWait::Skipped => {
+                        let mut outcome = skipped_outcome(
+                            shared,
+                            source.to_path_buf(),
+                            destination.to_path_buf(),
+                            size,
+                            "skipped by user",
+                        );
+                        outcome.scan = Some(scan);
+                        return Err(Box::new(outcome));
+                    }
+                },
+            };
+            if copy {
+                Ok(Some(scan))
+            } else {
+                let mut outcome = skipped_outcome(
+                    shared,
+                    source.to_path_buf(),
+                    destination.to_path_buf(),
+                    size,
+                    "skipped: not recognized by JagaPC",
+                );
+                outcome.scan = Some(scan);
+                Err(Box::new(outcome))
+            }
+        }
+    }
+}
+
+/// Emit [`Event::ScanCaution`] once per job and block for the answer,
+/// serialized across workers. The dialog lists every caution file in
+/// the job (the scanner may wait for its scan-ahead to finish).
+fn ask_scan_caution(
+    shared: &Shared,
+    source: &Path,
+    scan: &ScanOutcome,
+    skip_gen: u64,
+) -> ScanCautionWait {
+    let Ok(_guard) = shared.caution_lock.lock() else {
+        return ScanCautionWait::Cancelled;
+    };
+    if let Ok(decision) = shared.caution_decision.lock() {
+        if let Some(copy) = *decision {
+            return if copy {
+                ScanCautionWait::Copy
+            } else {
+                ScanCautionWait::Skip
+            };
+        }
+    }
+    if shared.control.is_unattended() {
+        // Never block unattended; unrecognized files skip. Not stored
+        // as the job decision: turning unattended off asks again.
+        return ScanCautionWait::Skip;
+    }
+    if shared.is_cancelled() {
+        return ScanCautionWait::Cancelled;
+    }
+    let mut files = shared
+        .spec
+        .scanner
+        .as_ref()
+        .map(|scanner| scanner.caution_files(&shared.control))
+        .unwrap_or_default();
+    if files.is_empty() {
+        files.push(ScanCautionFile {
+            source: source.to_path_buf(),
+            findings: scan.findings.clone(),
+        });
+    }
+    if shared.is_cancelled() {
+        return ScanCautionWait::Cancelled;
+    }
+    shared.control.prepare_scan_caution();
+    let _ = shared.tx.send(Event::ScanCaution { files });
+    let answer = shared.control.wait_scan_caution(source, skip_gen);
+    if matches!(answer, ScanCautionWait::Copy | ScanCautionWait::Skip)
+        && !shared.control.is_unattended()
+    {
+        if let Ok(mut decision) = shared.caution_decision.lock() {
+            *decision = Some(answer == ScanCautionWait::Copy);
+        }
+    }
+    answer
+}
+
+fn process_file_inner(
+    shared: &Shared,
+    source: PathBuf,
+    destination: PathBuf,
+    size: u64,
+    buffer: &mut [u8],
+    skip_gen: u64,
+) -> FileOutcome {
     let _ = shared.tx.send(Event::FileStarted {
         source: source.clone(),
         destination: destination.clone(),
@@ -796,6 +995,7 @@ fn finish_rename(
         source_hash: pre_hash,
         destination_hash,
         error: None,
+        scan: None,
     }
 }
 
@@ -1047,6 +1247,7 @@ fn copy_file(
         source_hash,
         destination_hash,
         error: None,
+        scan: None,
     }
 }
 

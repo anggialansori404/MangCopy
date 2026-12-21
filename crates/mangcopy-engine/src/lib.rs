@@ -81,8 +81,81 @@ pub enum VerifyMode {
     Sha256,
 }
 
+/// Verdict from a [`PreCopyScanner`] for one source file. Mirrors the
+/// JagaPC contract strings `aman` / `hati_hati` / `berbahaya`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanVerdict {
+    Safe,
+    Caution,
+    Danger,
+}
+
+/// One scanner finding. `reason_code` is a stable machine key
+/// (e.g. `reason.doubleExtension`); the UI maps it to friendly text
+/// and never shows the raw code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanFinding {
+    pub rule_id: String,
+    pub reason_code: String,
+    pub detector: String,
+    pub sha256: Option<String>,
+}
+
+/// Scanner result for one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanOutcome {
+    pub verdict: ScanVerdict,
+    pub findings: Vec<ScanFinding>,
+}
+
+/// A caution-flagged file, for the once-per-batch ask dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanCautionFile {
+    pub source: PathBuf,
+    pub findings: Vec<ScanFinding>,
+}
+
+/// What to do when the scanner flags a file `Caution` (unknown /
+/// unrecognized, not proven dangerous).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CautionPolicy {
+    /// Ask once per job with the full caution list; the answer
+    /// applies to every caution file in the job.
+    Ask,
+    Copy,
+    Skip,
+}
+
+/// Pre-copy file scanner (scan-while-copy). Implementations may scan
+/// ahead on their own thread; `scan` blocks until this file's verdict
+/// is known. Returning `None` means "no verdict" (scanner unavailable
+/// or per-file error) and the file copies normally — scanning must
+/// never block a copy it could not check.
+pub trait PreCopyScanner: Send + Sync {
+    fn scan(
+        &self,
+        source: &std::path::Path,
+        control: &JobControl,
+        skip_generation: u64,
+    ) -> Option<ScanOutcome>;
+
+    /// Every caution file in the job, for the ask dialog. May wait
+    /// for scan-ahead to finish; must return promptly (possibly a
+    /// partial list) once `control` is cancelled.
+    fn caution_files(&self, _control: &JobControl) -> Vec<ScanCautionFile> {
+        Vec::new()
+    }
+
+    /// True when scanning was requested but could not run at all
+    /// (e.g. the scanner program is not installed), so the summary
+    /// can say the files were not checked.
+    fn unavailable(&self) -> bool {
+        false
+    }
+}
+
 /// Everything the engine needs to run one job.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JobSpec {
     /// Files and/or directories to copy. Directories are copied
     /// recursively (empty directories preserved) into `destination_dir`
@@ -115,6 +188,13 @@ pub struct JobSpec {
     /// Conflict decision used while unattended (the configured
     /// default; `Skip` is the safe fallback for an `Ask` default).
     pub unattended_decision: ConflictDecision,
+    /// Optional pre-copy scanner (scan-while-copy). When set, every
+    /// file is checked before any byte lands at the destination:
+    /// `Danger` files are skipped, `Caution` files follow
+    /// `caution_policy`. `None` disables scanning entirely.
+    pub scanner: Option<std::sync::Arc<dyn PreCopyScanner>>,
+    /// What to do with files the scanner flags `Caution`.
+    pub caution_policy: CautionPolicy,
 }
 
 impl JobSpec {
@@ -131,6 +211,8 @@ impl JobSpec {
             parallel_workers: 0,
             unattended: false,
             unattended_decision: ConflictDecision::Skip,
+            scanner: None,
+            caution_policy: CautionPolicy::Ask,
         }
     }
 }
@@ -158,6 +240,9 @@ pub struct FileOutcome {
     /// Hex hash of the destination file when verification ran.
     pub destination_hash: Option<String>,
     pub error: Option<String>,
+    /// Pre-copy scan result when it was not `Safe` (blocked danger,
+    /// skipped/copied caution). `None` for safe or unscanned files.
+    pub scan: Option<ScanOutcome>,
 }
 
 /// Summary of a finished job.
@@ -169,6 +254,9 @@ pub struct JobReport {
     pub bytes_done: u64,
     pub cancelled: bool,
     pub elapsed: Duration,
+    /// A scanner was configured but unavailable, so files were
+    /// copied without being checked.
+    pub scan_unavailable: bool,
 }
 
 impl JobReport {
@@ -226,6 +314,19 @@ pub enum Event {
         source_modified: Option<SystemTime>,
         destination_modified: Option<SystemTime>,
     },
+    /// Caution files need one decision for the whole job. The worker
+    /// is blocked until the caller answers via
+    /// [`JobControl::resolve_scan_caution`] (or cancels). Emitted at
+    /// most once per job.
+    ScanCaution {
+        files: Vec<ScanCautionFile>,
+    },
+    /// A danger file was refused before any byte landed. Followed by
+    /// `FileSkipped`; the source is never touched.
+    ScanBlocked {
+        source: PathBuf,
+        findings: Vec<ScanFinding>,
+    },
     FileDone {
         source: PathBuf,
         destination: PathBuf,
@@ -277,12 +378,24 @@ struct ControlState {
     /// Mid-job verify-mode override (progress-view Verify checkbox);
     /// applies to files not yet verified.
     verify_override: Option<VerifyMode>,
+    /// Answer to a pending [`Event::ScanCaution`]: copy caution
+    /// files (`true`) or skip them (`false`).
+    scan_caution_answer: Option<bool>,
 }
 
 /// Outcome of a pause/conflict wait that can also end by skip request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WaitOutcome {
     Continue,
+    Cancelled,
+    Skipped,
+}
+
+/// Outcome of waiting for a scan-caution decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScanCautionWait {
+    Copy,
+    Skip,
     Cancelled,
     Skipped,
 }
@@ -368,11 +481,7 @@ impl JobControl {
         self.inner.state.lock().map(|s| s.skip_counter).unwrap_or(0)
     }
 
-    pub(crate) fn is_skip_requested(
-        &self,
-        source: &std::path::Path,
-        since_generation: u64,
-    ) -> bool {
+    pub fn is_skip_requested(&self, source: &std::path::Path, since_generation: u64) -> bool {
         self.inner
             .state
             .lock()
@@ -451,6 +560,62 @@ impl JobControl {
             state = match self.inner.condvar.wait(state) {
                 Ok(s) => s,
                 Err(_) => return WaitOutcome::Cancelled,
+            };
+        }
+    }
+
+    /// Answer a pending [`Event::ScanCaution`]: copy (`true`) or
+    /// skip (`false`) every caution file in the job.
+    pub fn resolve_scan_caution(&self, copy: bool) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.scan_caution_answer = Some(copy);
+        }
+        self.inner.condvar.notify_all();
+    }
+
+    pub(crate) fn prepare_scan_caution(&self) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.scan_caution_answer = None;
+        }
+    }
+
+    /// Block until the caller answers the pending scan-caution ask.
+    /// Also ends on cancel, on a skip request for `source`, or when
+    /// unattended mode is switched on (caution files then skip: an
+    /// unattended job never copies an unrecognized program).
+    pub(crate) fn wait_scan_caution(
+        &self,
+        source: &std::path::Path,
+        since_generation: u64,
+    ) -> ScanCautionWait {
+        let mut state = match self.inner.state.lock() {
+            Ok(s) => s,
+            Err(_) => return ScanCautionWait::Cancelled,
+        };
+        loop {
+            if state.cancelled {
+                return ScanCautionWait::Cancelled;
+            }
+            if let Some((target, generation)) = &state.skip_request {
+                if *generation > since_generation
+                    && target.as_deref().map(|t| t == source).unwrap_or(true)
+                {
+                    return ScanCautionWait::Skipped;
+                }
+            }
+            if state.unattended {
+                return ScanCautionWait::Skip;
+            }
+            if let Some(copy) = state.scan_caution_answer.take() {
+                return if copy {
+                    ScanCautionWait::Copy
+                } else {
+                    ScanCautionWait::Skip
+                };
+            }
+            state = match self.inner.condvar.wait(state) {
+                Ok(s) => s,
+                Err(_) => return ScanCautionWait::Cancelled,
             };
         }
     }

@@ -680,6 +680,39 @@ button {
   font-weight: 600;
 }
 
+/* JagaPC scan: blocked list in summary, caution dialog list */
+.scan-summary {
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+.scan-summary-title {
+  font-weight: 600;
+  color: var(--danger);
+  margin-bottom: 4px;
+}
+.scan-summary-note {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.scan-file-list {
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 10px;
+  margin-bottom: 12px;
+}
+.scan-file-row {
+  display: flex;
+  align-items: center;
+  padding: 5px 0;
+}
+.scan-file-row + .scan-file-row {
+  border-top: 1px solid var(--border);
+}
+
 .error-banner {
   display: flex;
   gap: 8px;

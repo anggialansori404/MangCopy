@@ -1,6 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
+  jagapcStatus,
   testCompletionSound,
+  type JagaPcStatus,
   testNotification,
   type ConflictPolicy,
   type OnFinishAction,
@@ -64,6 +66,21 @@ export default function SettingsView({
   onInstallUpdate,
 }: Props) {
   const patch = (partial: Partial<Settings>) => onChange({ ...settings, ...partial });
+  const [jagapc, setJagapc] = useState<JagaPcStatus | null>(null);
+  useEffect(() => {
+    let live = true;
+    jagapcStatus()
+      .then((status) => {
+        if (live) setJagapc(status);
+      })
+      .catch(() => {
+        if (live) setJagapc({ detected: false, path: null });
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+  const scanOn = settings.jagapcScanEnabled ?? jagapc?.detected ?? false;
   const [testMessage, setTestMessage] = useState<string | null>(null);
   const runTest = async (kind: "sound" | "notification") => {
     try {
@@ -161,6 +178,54 @@ export default function SettingsView({
               checked={settings.parallelSmallFiles}
               onChange={(checked) => patch({ parallelSmallFiles: checked })}
             />
+          </div>
+          <div className="settings-row">
+            <div className="settings-text">
+              <div className="settings-label">Check with JagaPC while copying</div>
+              <div className="settings-desc">
+                Every file is checked by JagaPC before it lands at the destination.
+                Dangerous files are refused and listed in the summary; the source is
+                never deleted.{" "}
+                {jagapc === null
+                  ? "Looking for JagaPC…"
+                  : jagapc.detected
+                    ? "JagaPC found on this PC."
+                    : "JagaPC not found — install it to enable checking. Copying works normally without it."}
+              </div>
+              {jagapc?.path && (
+                <div className="settings-path" title={displayPath(jagapc.path)}>
+                  {displayPath(jagapc.path)}
+                </div>
+              )}
+            </div>
+            <Switch
+              label="Check with JagaPC while copying"
+              checked={scanOn}
+              onChange={(checked) => patch({ jagapcScanEnabled: checked })}
+            />
+          </div>
+          <div className="settings-form-row">
+            <div className="settings-text">
+              <div className="settings-label">Files JagaPC doesn't recognize</div>
+              <div className="settings-desc">
+                Unknown programs are not proven dangerous. Ask once per session, or
+                always copy / always skip them.
+              </div>
+            </div>
+            <select
+              className="select settings-select"
+              value={settings.jagapcCautionPolicy}
+              disabled={!scanOn}
+              onChange={(e) =>
+                patch({
+                  jagapcCautionPolicy: e.target.value as Settings["jagapcCautionPolicy"],
+                })
+              }
+            >
+              <option value="ask">Ask me</option>
+              <option value="copy">Copy</option>
+              <option value="skip">Skip</option>
+            </select>
           </div>
         </div>
       </section>

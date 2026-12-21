@@ -19,6 +19,23 @@ export interface PlannedFile {
   size: number;
 }
 
+export interface ScanFinding {
+  ruleId: string;
+  reasonCode: string;
+  detector: string;
+  sha256: string | null;
+}
+
+export interface ScanOutcome {
+  verdict: "safe" | "caution" | "danger";
+  findings: ScanFinding[];
+}
+
+export interface ScanCautionFile {
+  source: string;
+  findings: ScanFinding[];
+}
+
 export interface Outcome {
   source: string;
   destination: string | null;
@@ -28,6 +45,8 @@ export interface Outcome {
   sourceHash: string | null;
   destinationHash: string | null;
   error: string | null;
+  /** JagaPC result when not safe (blocked / caution); null otherwise. */
+  scan: ScanOutcome | null;
 }
 
 export interface JobReport {
@@ -37,6 +56,8 @@ export interface JobReport {
   bytesDone: number;
   cancelled: boolean;
   elapsedMs: number;
+  /** Scan was on but JagaPC unavailable: files copied unchecked. */
+  scanUnavailable: boolean;
 }
 
 export type JobEvent =
@@ -66,6 +87,8 @@ export type JobEvent =
       sourceModifiedMs: number | null;
       destinationModifiedMs: number | null;
     }
+  | { type: "scanCaution"; files: ScanCautionFile[] }
+  | { type: "scanBlocked"; source: string; findings: ScanFinding[] }
   | { type: "fileDone"; source: string; destination: string; bytes: number }
   | { type: "fileSkipped"; source: string; reason: string }
   | { type: "fileFailed"; source: string; error: string }
@@ -82,6 +105,7 @@ export type JobEvent =
   | { type: "jobFinished"; jobId: number; report: JobReport; willAdvance: boolean };
 
 export type ConflictEvent = Extract<JobEvent, { type: "conflict" }>;
+export type ScanCautionEvent = Extract<JobEvent, { type: "scanCaution" }>;
 
 export interface JobRequest {
   sources: string[];
@@ -230,6 +254,20 @@ export function onOnFinishCancelled(handler: () => void): Promise<UnlistenFn> {
   return listen("on-finish-cancelled", () => handler());
 }
 
+/** Answer the scan-caution ask; remembered for this session only. */
+export function resolveScanCaution(copy: boolean): Promise<void> {
+  return invoke("resolve_scan_caution_cmd", { copy });
+}
+
+export interface JagaPcStatus {
+  detected: boolean;
+  path: string | null;
+}
+
+export function jagapcStatus(): Promise<JagaPcStatus> {
+  return invoke("jagapc_status_cmd");
+}
+
 export function resolveConflict(
   decision: ConflictDecision,
   applyToAll: boolean,
@@ -311,6 +349,9 @@ export interface Settings {
   parallelSmallFiles: boolean;
   completionNotification: boolean;
   onFinishAction: OnFinishAction;
+  /** null = auto (on when JagaPC is detected). */
+  jagapcScanEnabled: boolean | null;
+  jagapcCautionPolicy: "ask" | "copy" | "skip";
 }
 
 export function getSettings(): Promise<Settings> {

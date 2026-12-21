@@ -34,6 +34,7 @@ pub(crate) fn run_job(spec: JobSpec, control: JobControl, tx: Sender<Event>) -> 
                     "cannot create destination directory {}: {e}",
                     spec.destination_dir.display()
                 )),
+                scan: None,
             })
             .collect();
         let report = JobReport {
@@ -43,6 +44,7 @@ pub(crate) fn run_job(spec: JobSpec, control: JobControl, tx: Sender<Event>) -> 
             bytes_done: 0,
             cancelled: false,
             elapsed: started.elapsed(),
+            scan_unavailable: false,
         };
         let _ = tx.send(Event::JobStarted {
             total_files: report.total_files,

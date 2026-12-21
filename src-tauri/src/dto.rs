@@ -4,7 +4,9 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::queue::QueuedJob;
-use mangcopy_engine::{Event, FileStatus, JobReport, VerifyMode};
+use mangcopy_engine::{
+    Event, FileStatus, JobReport, ScanFinding, ScanOutcome, ScanVerdict, VerifyMode,
+};
 use serde::Serialize;
 
 #[derive(Debug, Serialize, Clone)]
@@ -35,6 +37,54 @@ pub(crate) struct SourceInfoDto {
 
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct ScanFindingDto {
+    pub(crate) rule_id: String,
+    pub(crate) reason_code: String,
+    pub(crate) detector: String,
+    pub(crate) sha256: Option<String>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScanOutcomeDto {
+    /// `"safe"` | `"caution"` | `"danger"`.
+    pub(crate) verdict: String,
+    pub(crate) findings: Vec<ScanFindingDto>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScanCautionFileDto {
+    pub(crate) source: String,
+    pub(crate) findings: Vec<ScanFindingDto>,
+}
+
+pub(crate) fn finding_dtos(findings: &[ScanFinding]) -> Vec<ScanFindingDto> {
+    findings
+        .iter()
+        .map(|f| ScanFindingDto {
+            rule_id: f.rule_id.clone(),
+            reason_code: f.reason_code.clone(),
+            detector: f.detector.clone(),
+            sha256: f.sha256.clone(),
+        })
+        .collect()
+}
+
+pub(crate) fn scan_dto(scan: &Option<ScanOutcome>) -> Option<ScanOutcomeDto> {
+    scan.as_ref().map(|scan| ScanOutcomeDto {
+        verdict: match scan.verdict {
+            ScanVerdict::Safe => "safe",
+            ScanVerdict::Caution => "caution",
+            ScanVerdict::Danger => "danger",
+        }
+        .to_string(),
+        findings: finding_dtos(&scan.findings),
+    })
+}
+
+#[derive(Debug, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct OutcomeDto {
     pub(crate) source: String,
     pub(crate) destination: Option<String>,
@@ -44,6 +94,7 @@ pub(crate) struct OutcomeDto {
     pub(crate) source_hash: Option<String>,
     pub(crate) destination_hash: Option<String>,
     pub(crate) error: Option<String>,
+    pub(crate) scan: Option<ScanOutcomeDto>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -71,6 +122,7 @@ pub(crate) struct ReportDto {
     pub(crate) bytes_done: u64,
     pub(crate) cancelled: bool,
     pub(crate) elapsed_ms: u64,
+    pub(crate) scan_unavailable: bool,
 }
 
 /// Engine events reshaped for the frontend (camelCase, paths as strings,
@@ -110,6 +162,13 @@ pub(crate) enum JobEventDto {
         destination_size: u64,
         source_modified_ms: Option<i64>,
         destination_modified_ms: Option<i64>,
+    },
+    ScanCaution {
+        files: Vec<ScanCautionFileDto>,
+    },
+    ScanBlocked {
+        source: String,
+        findings: Vec<ScanFindingDto>,
     },
     FileDone {
         source: String,
@@ -197,6 +256,7 @@ pub(crate) fn report_dto(report: &JobReport) -> ReportDto {
                 source_hash: o.source_hash.clone(),
                 destination_hash: o.destination_hash.clone(),
                 error: o.error.clone(),
+                scan: scan_dto(&o.scan),
             })
             .collect(),
         total_files: report.total_files,
@@ -204,6 +264,7 @@ pub(crate) fn report_dto(report: &JobReport) -> ReportDto {
         bytes_done: report.bytes_done,
         cancelled: report.cancelled,
         elapsed_ms: report.elapsed.as_millis() as u64,
+        scan_unavailable: report.scan_unavailable,
     }
 }
 
@@ -261,6 +322,19 @@ pub(crate) fn event_dto(event: Event, context: &EventContext) -> JobEventDto {
             destination_size,
             source_modified_ms: time_ms(source_modified),
             destination_modified_ms: time_ms(destination_modified),
+        },
+        Event::ScanCaution { files } => JobEventDto::ScanCaution {
+            files: files
+                .iter()
+                .map(|f| ScanCautionFileDto {
+                    source: path_string(&f.source),
+                    findings: finding_dtos(&f.findings),
+                })
+                .collect(),
+        },
+        Event::ScanBlocked { source, findings } => JobEventDto::ScanBlocked {
+            source: path_string(&source),
+            findings: finding_dtos(&findings),
         },
         Event::FileDone {
             source,
@@ -409,12 +483,14 @@ mod dto_tests {
                     source_hash: None,
                     destination_hash: None,
                     error: None,
+                    scan: None,
                 }],
                 total_files: 1,
                 total_bytes: 152_000,
                 bytes_done: 152_000,
                 cancelled: false,
                 elapsed: Duration::from_millis(12),
+                scan_unavailable: false,
             },
         });
         assert_eq!(finished["type"], "jobFinished");
@@ -424,6 +500,23 @@ mod dto_tests {
         assert_eq!(finished["report"]["bytesDone"], 152_000);
         assert_eq!(finished["report"]["cancelled"], false);
         assert_eq!(finished["report"]["elapsedMs"], 12);
+        assert_eq!(finished["report"]["scanUnavailable"], false);
+        assert!(finished["report"]["outcomes"][0]["scan"].is_null());
+
+        let blocked = json(Event::ScanBlocked {
+            source: "E:\\invoice.pdf.exe".into(),
+            findings: vec![ScanFinding {
+                rule_id: "double_extension".to_string(),
+                reason_code: "reason.doubleExtension".to_string(),
+                detector: "jagapc".to_string(),
+                sha256: None,
+            }],
+        });
+        assert_eq!(blocked["type"], "scanBlocked");
+        assert_eq!(
+            blocked["findings"][0]["reasonCode"],
+            "reason.doubleExtension"
+        );
         assert_eq!(finished["report"]["outcomes"][0]["status"], "copied");
         assert_eq!(
             finished["report"]["outcomes"][0]["destination"],

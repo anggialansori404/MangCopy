@@ -233,6 +233,14 @@ fn run_job(spec: JobSpec) -> ExitCode {
                     destination_size,
                 );
             }
+            // The CLI never attaches a scanner; these only fire for
+            // scan-while-copy jobs in the desktop app.
+            Event::ScanCaution { files } => {
+                println!("  {} file(s) not recognized by JagaPC", files.len());
+            }
+            Event::ScanBlocked { source, .. } => {
+                println!("  BLOCKED by JagaPC {}", source.display());
+            }
             Event::FileDone { .. } => {}
             Event::FileSkipped { source, reason } => {
                 println!("  SKIPPED {} — {reason}", source.display());

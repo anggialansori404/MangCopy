@@ -12,6 +12,8 @@ import { AppBanners } from "./components/AppBanners";
 import { Toolbar, type ToolbarMenuItem, type View } from "./components/Toolbar";
 import JobsSidebar from "./components/JobsSidebar";
 import ConflictDialog from "./components/ConflictDialog";
+import ScanCautionDialog from "./components/ScanCautionDialog";
+import { scanReasonText } from "./lib/jagapc";
 import { useShellIntegration } from "./hooks/useShellIntegration";
 import { useUpdater } from "./hooks/useUpdater";
 import {
@@ -62,6 +64,7 @@ import {
   removeHistoryEntry,
   removeQueueJob,
   resolveConflict,
+  resolveScanCaution,
   setQueuePaused,
   setUnattended,
   setVerifyEnabled,
@@ -73,6 +76,7 @@ import {
   updateSettings,
   type ConflictDecision,
   type ConflictEvent,
+  type ScanCautionEvent,
   type ConflictPolicy,
   type HistoryEntry,
   type JobEvent,
@@ -102,6 +106,8 @@ const DEFAULT_SETTINGS: Settings = {
   parallelSmallFiles: true,
   completionNotification: true,
   onFinishAction: "keep",
+  jagapcScanEnabled: null,
+  jagapcCautionPolicy: "ask",
 };
 
 const EMPTY_QUEUE: QueueSnapshot = {
@@ -139,6 +145,7 @@ export default function App() {
   });
   const [paused, setPaused] = useState(false);
   const [conflict, setConflict] = useState<ConflictEvent | null>(null);
+  const [scanCaution, setScanCaution] = useState<ScanCautionEvent | null>(null);
   const [report, setReport] = useState<JobReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
@@ -239,6 +246,7 @@ export default function App() {
       setRows([]);
       setReport(null);
       setConflict(null);
+      setScanCaution(null);
       setPaused(false);
       setOperation(job.operation ?? "copy");
       setOperationDetected(job.paste && job.operation ? job.operation : null);
@@ -474,6 +482,7 @@ export default function App() {
           setPaused(false);
           setReport(null);
           setConflict(null);
+          setScanCaution(null);
           startedAtRef.current = Date.now();
           setPhase("running");
           phaseRef.current = "running";
@@ -514,6 +523,16 @@ export default function App() {
         case "conflict":
           setConflict(event);
           break;
+        case "scanCaution":
+          setScanCaution(event);
+          break;
+        case "scanBlocked":
+          updateRow(event.source, {
+            status: "skipped",
+            note: `Blocked by JagaPC — ${scanReasonText(event.findings)}`,
+          });
+          appendLog(`Blocked by JagaPC ${event.source}: ${scanReasonText(event.findings)}`);
+          break;
         case "fileDone":
           updateRow(event.source, { status: "done", destination: event.destination });
           break;
@@ -545,6 +564,7 @@ export default function App() {
           const report = event.report ?? null;
           setReport(report);
           setConflict(null);
+          setScanCaution(null);
           setPaused(false);
           stuckSinceRef.current = null;
           if (event.willAdvance) {
@@ -582,7 +602,13 @@ export default function App() {
                 verified: outcome.verified,
                 sourceHash: outcome.sourceHash,
                 destinationHash: outcome.destinationHash,
-                note: outcome.error,
+                note:
+                  outcome.scan?.verdict === "danger"
+                    ? `Blocked by JagaPC — ${scanReasonText(outcome.scan.findings)}`
+                    : outcome.scan?.verdict === "caution" &&
+                        outcome.status === "skipped"
+                      ? `Skipped — ${scanReasonText(outcome.scan.findings)}`
+                      : outcome.error,
               };
             }
             return next;
@@ -663,6 +689,7 @@ export default function App() {
           );
           if (last) setReport(last.report);
           setConflict(null);
+          setScanCaution(null);
           setPaused(false);
           willAdvanceSinceRef.current = null;
           stuckSinceRef.current = null;
@@ -902,7 +929,10 @@ export default function App() {
   const toggleUnattended = useCallback(
     (enabled: boolean) => {
       setUnattendedState(enabled);
-      if (enabled) setConflict(null);
+      if (enabled) {
+        setConflict(null);
+        setScanCaution(null);
+      }
       void setUnattended(enabled).catch((e) => setError(String(e)));
       appendLog(`Unattended ${enabled ? "on" : "off"}`);
     },
@@ -1110,6 +1140,7 @@ export default function App() {
     setRows([]);
     setReport(null);
     setConflict(null);
+    setScanCaution(null);
     setPaused(false);
     setOperation(entry.operation);
     setOperationDetected(null);
@@ -1153,6 +1184,11 @@ export default function App() {
     }
   };
 
+  const onResolveScanCaution = async (copy: boolean) => {
+    setScanCaution(null);
+    await resolveScanCaution(copy);
+  };
+
   const onResolveConflict = async (decision: ConflictDecision, applyToAll: boolean) => {
     setConflict(null);
     await resolveConflict(decision, applyToAll);
@@ -1160,6 +1196,7 @@ export default function App() {
 
   const onCancel = async () => {
     setConflict(null);
+    setScanCaution(null);
     await cancelJob();
   };
 
@@ -1413,6 +1450,7 @@ export default function App() {
               // Skip wakes pause/conflict waits in the engine; mirror
               // that in local UI state.
               setConflict(null);
+              setScanCaution(null);
               setPaused(false);
               void skipCurrentFile(progress.currentFile).catch((e) => setError(String(e)));
             }}
@@ -1519,6 +1557,13 @@ export default function App() {
         </div>
       )}
 
+      {scanCaution && (
+        <ScanCautionDialog
+          caution={scanCaution}
+          onResolve={(copy) => void onResolveScanCaution(copy)}
+          onCancelJob={() => void onCancel()}
+        />
+      )}
       {conflict && (
         <ConflictDialog
           key={`${conflict.source}->${conflict.destination}`}

@@ -47,6 +47,14 @@ pub struct Settings {
     /// `"sleep"`, or `"shutdown"`. Sleep/shutdown only run after a
     /// successful queue drain, with a cancellable countdown.
     pub on_finish_action: String,
+    /// Scan files with JagaPC before they land (scan-while-copy).
+    /// `None` = auto: on when JagaPC is detected, off (silently)
+    /// when it is not. `Some(true)` with JagaPC missing still runs
+    /// the fallback path so the summary can say files were unchecked.
+    pub jagapc_scan_enabled: Option<bool>,
+    /// Caution-file policy: `"ask"` (once per session), `"copy"`,
+    /// or `"skip"`.
+    pub jagapc_caution_policy: String,
 }
 
 impl Default for Settings {
@@ -64,6 +72,8 @@ impl Default for Settings {
             parallel_small_files: true,
             completion_notification: true,
             on_finish_action: "keep".to_string(),
+            jagapc_scan_enabled: None,
+            jagapc_caution_policy: "ask".to_string(),
         }
     }
 }
@@ -93,6 +103,9 @@ impl Settings {
             "keep" | "close" | "sleep" | "shutdown"
         ) {
             self.on_finish_action = "keep".to_string();
+        }
+        if !matches!(self.jagapc_caution_policy.as_str(), "ask" | "copy" | "skip") {
+            self.jagapc_caution_policy = "ask".to_string();
         }
         self
     }
@@ -266,6 +279,8 @@ mod tests {
             parallel_small_files: false,
             completion_notification: false,
             on_finish_action: "sleep".to_string(),
+            jagapc_scan_enabled: Some(true),
+            jagapc_caution_policy: "skip".to_string(),
         };
         save_settings(&path, &settings).expect("save settings");
         assert_eq!(load_settings(&path), settings);
@@ -285,6 +300,9 @@ mod tests {
         assert!(!loaded.start_with_windows);
         // Parallel small-file copy defaults on for old settings files.
         assert!(loaded.parallel_small_files);
+        // JagaPC scan defaults to auto (on only when detected).
+        assert_eq!(loaded.jagapc_scan_enabled, None);
+        assert_eq!(loaded.jagapc_caution_policy, "ask");
         assert!(loaded.completion_notification);
         assert_eq!(loaded.on_finish_action, "keep");
         let _ = fs::remove_dir_all(dir);

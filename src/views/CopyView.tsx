@@ -12,6 +12,7 @@ import {
   type VerifyMode,
 } from "../lib/api";
 import { baseName, displayPath, formatDuration, humanBytes, humanSpeed, parentDir } from "../lib/format";
+import { scanReasonText } from "../lib/jagapc";
 
 export type Phase = "setup" | "running" | "done";
 
@@ -369,6 +370,33 @@ export function CopyView(props: CopyViewProps) {
                     {formatDuration(report.elapsedMs / 1000)}
                   </span>
                 </div>
+                {report.outcomes.some((o) => o.scan?.verdict === "danger") && (
+                  <div className="scan-summary">
+                    <div className="scan-summary-title">
+                      <i className="bi bi-shield-x" aria-hidden /> Blocked by JagaPC — not{" "}
+                      {operation === "move" ? "moved" : "copied"}:
+                    </div>
+                    {report.outcomes
+                      .filter((o) => o.scan?.verdict === "danger")
+                      .map((o) => (
+                        <div className="scan-file-row" key={o.source}>
+                          <div className="row-main">
+                            <div className="row-name" title={displayPath(o.source)}>
+                              {baseName(o.source)}
+                            </div>
+                            <div className="row-note warn">
+                              {o.scan ? scanReasonText(o.scan.findings) : ""}
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                )}
+                {report.scanUnavailable && (
+                  <div className="scan-summary-note">
+                    JagaPC not found — files were not checked.
+                  </div>
+                )}
               </section>
             )}
 

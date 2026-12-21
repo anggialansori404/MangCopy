@@ -41,4 +41,8 @@ pub(crate) struct AppState {
     /// after a newer one was scheduled or cancelled.
     pub(crate) on_finish_cancelled: AtomicBool,
     pub(crate) on_finish_generation: AtomicU64,
+    /// Scan-caution answer remembered for this app session only:
+    /// copy (`true`) / skip (`false`) unrecognized files without
+    /// asking again. Never persisted.
+    pub(crate) scan_caution_session: Mutex<Option<bool>>,
 }

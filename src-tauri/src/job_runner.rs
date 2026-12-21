@@ -8,8 +8,8 @@ use crate::launch::LaunchJobDto;
 use crate::queue::{JobRequest, QueueSnapshot, QueuedJob, StartNext};
 use crate::storage::{HistoryEntry, HistoryFailure, Settings};
 use mangcopy_engine::{
-    plan_files, start_job, ConflictDecision, ConflictPolicy, Event, FileStatus, JobReport, JobSpec,
-    Operation, VerifyMode,
+    plan_files, start_job, CautionPolicy, ConflictDecision, ConflictPolicy, Event, FileStatus,
+    JobReport, JobSpec, Operation, VerifyMode,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -470,6 +470,36 @@ pub(crate) fn launch_queued_job(app: AppHandle, job: QueuedJob) {
             size: file.size,
         })
         .collect::<Vec<_>>();
+
+    // Scan-while-copy: one JagaPC batch process per job, scanning
+    // ahead while safe files copy. Auto (None) means on only when
+    // JagaPC is detected; explicitly on with JagaPC missing still
+    // attaches the fallback scanner so the summary can say the files
+    // were not checked. A caution answer given earlier this session
+    // wins over the configured policy.
+    let scan_enabled = settings
+        .jagapc_scan_enabled
+        .unwrap_or_else(|| crate::jagapc::locate().is_some());
+    if scan_enabled {
+        let session_decision = app
+            .state::<AppState>()
+            .scan_caution_session
+            .lock()
+            .ok()
+            .and_then(|session| *session);
+        spec.caution_policy = match session_decision {
+            Some(true) => CautionPolicy::Copy,
+            Some(false) => CautionPolicy::Skip,
+            None => match settings.jagapc_caution_policy.as_str() {
+                "copy" => CautionPolicy::Copy,
+                "skip" => CautionPolicy::Skip,
+                _ => CautionPolicy::Ask,
+            },
+        };
+        spec.scanner = Some(crate::jagapc::start(
+            planned_files.iter().map(|f| f.source.clone()).collect(),
+        ));
+    }
 
     let running = start_job(spec);
     if let Ok(mut slot) = app.state::<AppState>().control.lock() {

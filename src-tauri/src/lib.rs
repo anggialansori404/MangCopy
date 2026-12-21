@@ -10,6 +10,7 @@ mod autostart;
 mod commands;
 mod dto;
 mod intercept_glue;
+mod jagapc;
 mod job_runner;
 mod launch;
 mod notify;
@@ -181,6 +182,8 @@ pub fn run() {
             commands::test_notification_cmd,
             commands::cancel_on_finish_cmd,
             commands::resolve_conflict,
+            commands::resolve_scan_caution_cmd,
+            commands::jagapc_status_cmd,
             commands::plan_files_cmd,
             commands::stat_paths,
             commands::open_destination,

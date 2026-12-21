@@ -73,6 +73,13 @@ and it's optional per job.
   "apply to all".
 - **Verification** — optional post-copy checksum check (CRC32 fast mode,
   SHA-256 strict mode).
+- **JagaPC scan-while-copy** — when [JagaPC](https://github.com/anggialansori404/JagaPC)
+  is installed, every file is checked before it lands at the destination
+  (one batch scan process per job, scanning ahead while safe files copy).
+  Dangerous files are refused and listed in the summary with the reason;
+  the source is never deleted. Files JagaPC doesn't recognize ask once
+  per session (or always copy / always skip, in Settings). Without
+  JagaPC, copying works exactly as before.
 - **Ctrl+V interception (optional, off by default)** — resident tray mode
   opens MangCopy's paste dialog when you paste files in Explorer or on the
   desktop, with destination and Copy/Move operation detected automatically.
