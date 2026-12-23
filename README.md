@@ -1,4 +1,8 @@
-# MangCopy
+# MangCopy — Fast File Copy for Windows (TeraCopy Alternative)
+
+[![Downloads](https://img.shields.io/github/downloads/anggialansori404/MangCopy/total)](https://github.com/anggialansori404/MangCopy/releases) [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE) ![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)
+
+![MangCopy — fast file copy for Windows](docs/social-preview.png)
 
 **Reliable file copying for Windows — pause/resume, error recovery, queue, and checksum verification. Written in Rust.**
 
@@ -27,7 +31,9 @@ checksum so you *know* the copy is intact.
 
 Explorer copy is fine until it isn't: one locked file kills a 40 GB job at
 97%, two pastes fight over the same disk, and when it finishes you have no
-proof the copy is intact. MangCopy keeps the familiar Ctrl+C / Ctrl+X /
+proof the copy is intact. *Aplikasi copy file cepat untuk Windows — alternatif TeraCopy dengan pause/resume dan verifikasi checksum.*
+
+**[⬇ Download MangCopy](https://github.com/anggialansori404/MangCopy/releases/latest)** — Windows installer + portable exe. MangCopy keeps the familiar Ctrl+C / Ctrl+X /
 Ctrl+V flow and fixes what happens after you press paste.
 
 | | Windows Explorer (default) | MangCopy |
@@ -132,3 +138,12 @@ Full specification and acceptance criteria: [PLAN.md](PLAN.md).
 ## License
 
 [MIT](LICENSE)
+
+---
+
+## More from MangDev
+
+- [JagaPC](https://github.com/anggialansori404/JagaPC) — second-layer antivirus for Windows, USB & download protection
+- [MangDrive](https://github.com/anggialansori404/MangDrive) — Telegram cloud storage for Android
+- [MangArus](https://github.com/anggialansori404/MangArus) — internet speed meter & data-usage monitor for Android
+- [MangCopy](https://github.com/anggialansori404/MangCopy) — fast, reliable file copy for Windows, a TeraCopy alternative
