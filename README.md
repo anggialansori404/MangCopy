@@ -2,7 +2,7 @@
 
 [![Downloads](https://img.shields.io/github/downloads/anggialansori404/MangCopy/total)](https://github.com/anggialansori404/MangCopy/releases) [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE) ![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)
 
-![MangCopy — fast file copy for Windows](docs/social-preview.png)
+![MangCopy — fast file copy for Windows](docs/banner.png)
 
 **Reliable file copying for Windows — pause/resume, error recovery, queue, and checksum verification. Written in Rust.**
 
